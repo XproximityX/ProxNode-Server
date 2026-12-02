@@ -2,11 +2,23 @@
 import express from 'express';
 import cors from 'cors';
 import crypto from 'crypto';
-import fs from 'fs';
-import path from 'path';
 import { AccessToken, RoomServiceClient } from 'livekit-server-sdk';
+import {
+  FREE_WAN_SEC,
+  UserRecord,
+  addWanUsage,
+  isFreeChannel,
+  loadPermanentChannels,
+  loadUsers,
+  todayUTC,
+  updateChannels,
+  updateUsers,
+  wanUsedToday,
+} from './store';
 
 const app = express();
+// Behind Caddy: without this every client shares one address and one registration allowance.
+app.set('trust proxy', ['loopback', 'linklocal', 'uniquelocal']);
 app.use(cors());
 app.use(express.json());
 
@@ -15,61 +27,18 @@ const API_KEY = 'devkey';
 const API_SECRET = 'secret';
 const roomService = new RoomServiceClient(LIVEKIT_URL, API_KEY, API_SECRET);
 
-const WHITELIST_PATH = path.resolve(__dirname, '..', 'users.txt');
-const CHANNELS_PATH = path.resolve(__dirname, '..', 'channels.txt');
-
-function loadWhitelistUsers(): Record<string, string> {
-  const users: Record<string, string> = {};
-  try {
-    if (!fs.existsSync(WHITELIST_PATH)) return users;
-    const raw = fs.readFileSync(WHITELIST_PATH, 'utf8');
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith('#')) continue;
-      const sep = trimmed.indexOf(':');
-      if (sep <= 0) continue;
-      const user = trimmed.slice(0, sep).trim();
-      const pass = trimmed.slice(sep + 1).trim();
-      if (user && pass) users[user] = pass;
-    }
-  } catch (err) {
-    console.error('Failed to read users.txt:', err);
-  }
-  return users;
-}
-
-function isUserAllowed(username: string): boolean {
-  const users = loadWhitelistUsers();
-  return Object.keys(users).some((u) => u.toLowerCase() === username.toLowerCase());
-}
-
-function loadPermanentChannels(): Map<string, { name: string; pin: string }> {
-  const map = new Map<string, { name: string; pin: string }>();
-  try {
-    if (!fs.existsSync(CHANNELS_PATH)) return map;
-    const raw = fs.readFileSync(CHANNELS_PATH, 'utf8');
-    for (const line of raw.split(/\r?\n/)) {
-      const trimmed = line.trim();
-      if (!trimmed || trimmed.startsWith('#')) continue;
-      const sep = trimmed.indexOf(':');
-      if (sep > 0) {
-        const name = trimmed.slice(0, sep).trim();
-        const pin = trimmed.slice(sep + 1).trim();
-        if (name) map.set(name.toLowerCase(), { name, pin });
-      } else {
-        map.set(trimmed.toLowerCase(), { name: trimmed, pin: '' });
-      }
-    }
-  } catch (err) {
-    console.error('Failed to read channels.txt:', err);
-  }
-  return map;
-}
+const MAX_FREE_PER_CHANNEL = 4;
+const MAX_OWNED_CHANNELS = 8;
+const PROXY_PREFIX = 'proxy-';
+const SEAT_HOLD_MS = 15000;
+const REGISTER_LIMIT = 5;
+const REGISTER_WINDOW_MS = 60 * 60 * 1000;
 
 interface CachedRoom {
   name: string;
   numParticipants: number;
   participants: string[];
+  freeParticipants: string[];
   hasPin: boolean;
   permanent: boolean;
   createdAt: number;
@@ -78,26 +47,77 @@ interface CachedRoom {
 const activeSessions = new Map<string, string>();
 const channelPins = new Map<string, string>();
 const roomCache = new Map<string, CachedRoom>();
+/** Free users currently in LiveKit; `pending` is presence time not yet written to users.txt. */
+const wanLive = new Map<string, { last: number; pending: number }>();
+/** Free seats promised by /token whose holder has not shown up in LiveKit yet: user -> seat. */
+const heldSeats = new Map<string, { channel: string; at: number }>();
+const registrations = new Map<string, number[]>();
 
-function getAuthenticatedUser(authHeader: string): string | null {
-  const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
-  const user = activeSessions.get(bearer);
-  if (!user) return null;
-  if (!isUserAllowed(user)) {
-    activeSessions.delete(bearer);
-    return null;
+function sessionUser(token: string): UserRecord | null {
+  const name = activeSessions.get(token);
+  if (!name) return null;
+  const user = loadUsers().get(name.toLowerCase());
+  if (!user) activeSessions.delete(token);
+  return user ?? null;
+}
+
+function getAuthenticatedUser(authHeader: string): UserRecord | null {
+  return sessionUser(authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '');
+}
+
+/** null = unlimited (pro). */
+function wanRemaining(user: UserRecord): number | null {
+  if (user.tier === 'pro') return null;
+  const pending = wanLive.get(user.username.toLowerCase())?.pending ?? 0;
+  return Math.max(0, Math.round(FREE_WAN_SEC - wanUsedToday(user) - pending));
+}
+
+function openSession(user: UserRecord) {
+  const authToken = crypto.randomBytes(24).toString('hex');
+  activeSessions.set(authToken, user.username);
+  return { authToken, username: user.username, tier: user.tier, wanRemainingSec: wanRemaining(user) };
+}
+
+function recordWan(username: string, seconds: number) {
+  if (seconds <= 0) return;
+  try {
+    addWanUsage(username, seconds);
+  } catch (err) {
+    console.error('Failed to record WAN usage:', err);
   }
-  return user;
+}
+
+function trackWanPresence(present: Set<string>, complete: boolean) {
+  const now = Date.now();
+  for (const name of present) {
+    const live = wanLive.get(name);
+    if (!live) {
+      wanLive.set(name, { last: now, pending: 0 });
+      continue;
+    }
+    live.pending += (now - live.last) / 1000;
+    live.last = now;
+    if (live.pending >= 10) {
+      const whole = Math.floor(live.pending);
+      live.pending -= whole;
+      recordWan(name, whole);
+    }
+  }
+  if (!complete) return; // a failed participant query is not a disconnect
+  for (const [name, live] of wanLive) {
+    if (present.has(name)) continue;
+    wanLive.delete(name);
+    recordWan(name, Math.round(live.pending));
+  }
 }
 
 async function syncRoomsFromLiveKit() {
   const permChannels = loadPermanentChannels();
-  const validUsers = loadWhitelistUsers();
-  const validSet = new Set(Object.keys(validUsers).map((u) => u.toLowerCase()));
+  const users = loadUsers();
   const liveKeys = new Set<string>();
 
   for (const [token, user] of activeSessions.entries()) {
-    if (!validSet.has(user.toLowerCase())) activeSessions.delete(token);
+    if (!users.has(user.toLowerCase())) activeSessions.delete(token);
   }
 
   for (const [key, perm] of permChannels.entries()) {
@@ -105,33 +125,59 @@ async function syncRoomsFromLiveKit() {
     else channelPins.delete(key);
   }
 
+  const mayStay = (identity: string, roomKey: string): boolean => {
+    // A blind proxy stands in for an offline pro user and is never charged or counted.
+    if (identity.startsWith(PROXY_PREFIX)) return users.get(identity.slice(PROXY_PREFIX.length))?.tier === 'pro';
+    const user = users.get(identity);
+    if (!user) return false;
+    return user.tier === 'pro' || (isFreeChannel(roomKey) && (wanRemaining(user) ?? 1) > 0);
+  };
+
   try {
     const lkRooms = await roomService.listRooms();
+    const presentFree = new Set<string>();
+    let complete = true;
     for (const r of lkRooms) {
       const key = r.name.toLowerCase();
       liveKeys.add(key);
-      let names: string[] = [];
+      const names: string[] = [];
+      const freeNames: string[] = [];
+      const addName = (name: string) => {
+        if (!names.some((n) => n.toLowerCase() === name.toLowerCase())) names.push(name);
+      };
       try {
         const parts = await roomService.listParticipants(r.name);
         for (const p of parts) {
           const id = p.identity || p.name || '';
-          if (id && !validSet.has(id.toLowerCase())) {
+          if (!id) continue;
+          const lower = id.toLowerCase();
+          if (!mayStay(lower, key)) {
             await roomService.removeParticipant(r.name, id).catch(() => {});
-          } else if (id) {
-            names.push(id);
+          } else if (lower.startsWith(PROXY_PREFIX)) {
+            addName(id.slice(PROXY_PREFIX.length));
+          } else {
+            addName(id);
+            if (users.get(lower)?.tier === 'free') {
+              freeNames.push(id);
+              presentFree.add(lower);
+            }
           }
         }
-      } catch {}
+      } catch {
+        complete = false;
+      }
       const perm = permChannels.get(key);
       roomCache.set(key, {
         name: perm ? perm.name : r.name,
         numParticipants: names.length,
         participants: names,
+        freeParticipants: freeNames,
         hasPin: channelPins.has(key),
         permanent: Boolean(perm),
         createdAt: roomCache.get(key)?.createdAt ?? Date.now(),
       });
     }
+    trackWanPresence(presentFree, complete);
   } catch {}
 
   for (const [key, perm] of permChannels.entries()) {
@@ -140,6 +186,7 @@ async function syncRoomsFromLiveKit() {
         name: perm.name,
         numParticipants: 0,
         participants: [],
+        freeParticipants: [],
         hasPin: Boolean(perm.pin),
         permanent: true,
         createdAt: roomCache.get(key)?.createdAt ?? Date.now(),
@@ -158,25 +205,104 @@ async function syncRoomsFromLiveKit() {
 
 setInterval(syncRoomsFromLiveKit, 2500);
 
+/** True if `username` got (or already has) one of the free seats in `key`. */
+function takeFreeSeat(username: string, key: string): boolean {
+  const self = username.toLowerCase();
+  const now = Date.now();
+  const taken = new Set((roomCache.get(key)?.freeParticipants ?? []).map((n) => n.toLowerCase()));
+  for (const [user, seat] of heldSeats) {
+    if (now - seat.at > SEAT_HOLD_MS) heldSeats.delete(user);
+    else if (seat.channel === key) taken.add(user);
+  }
+  taken.delete(self);
+  if (taken.size >= MAX_FREE_PER_CHANNEL) return false;
+  heldSeats.set(self, { channel: key, at: now });
+  return true;
+}
+
 app.post('/login', (req, res) => {
   const username = String(req.body?.username ?? '').trim();
   const password = String(req.body?.password ?? '');
   if (!username || !password) return res.status(400).json({ error: 'Username and password are required' });
 
-  const users = loadWhitelistUsers();
-  const matchedKey = Object.keys(users).find((u) => u.toLowerCase() === username.toLowerCase());
-  if (!matchedKey || users[matchedKey] !== password) {
+  const user = loadUsers().get(username.toLowerCase());
+  if (!user || user.password !== password) {
     return res.status(401).json({ error: 'Invalid username or password' });
   }
+  if (user.tier === 'free' && user.wanResetDate !== todayUTC()) {
+    try {
+      addWanUsage(user.username, 0); // persists the daily reset
+    } catch (err) {
+      console.error('Failed to reset daily WAN usage:', err);
+    }
+  }
+  return res.json(openSession(user));
+});
 
-  const authToken = crypto.randomBytes(24).toString('hex');
-  activeSessions.set(authToken, matchedKey);
-  return res.json({ authToken, username: matchedKey });
+app.post('/register', (req, res) => {
+  const username = String(req.body?.username ?? '').trim();
+  const password = String(req.body?.password ?? '');
+  if (!/^[a-zA-Z0-9_-]{3,20}$/.test(username)) {
+    return res.status(400).json({ error: 'Username must be 3-20 letters, digits, _ or -' });
+  }
+  // These identities belong to WAN proxies and login-free relays.
+  if (/^(proxy|relay)-/i.test(username)) return res.status(400).json({ error: 'That username is reserved' });
+  // users.txt holds one account per line: a line break in a password could inject another account.
+  if (password.length < 4 || password.length > 64 || password !== password.trim() || /[\x00-\x1f\x7f]/.test(password)) {
+    return res.status(400).json({ error: 'Password must be 4-64 characters without leading or trailing spaces' });
+  }
+
+  const ip = req.ip ?? 'unknown';
+  const now = Date.now();
+  for (const [addr, times] of registrations) {
+    const fresh = times.filter((t) => now - t < REGISTER_WINDOW_MS);
+    if (fresh.length > 0) registrations.set(addr, fresh);
+    else registrations.delete(addr);
+  }
+  const recent = registrations.get(ip) ?? [];
+  if (recent.length >= REGISTER_LIMIT) {
+    return res.status(429).json({ error: 'Too many sign-ups from this network. Try again in an hour.' });
+  }
+
+  const user: UserRecord = { username, password, tier: 'free', wanUsedSec: 0, wanResetDate: todayUTC() };
+  let taken = false;
+  try {
+    updateUsers((users) => {
+      taken = users.has(username.toLowerCase());
+      if (!taken) users.set(username.toLowerCase(), user);
+    });
+  } catch (err) {
+    console.error('Registration failed:', err);
+    return res.status(500).json({ error: 'Could not create the account. Try again.' });
+  }
+  if (taken) return res.status(409).json({ error: 'That username is already taken' });
+  registrations.set(ip, [...recent, now]);
+  return res.json(openSession(user));
+});
+
+/**
+ * Free clients report the WAN audio they receive through a nearby pro gateway over BLE. Time they spend in
+ * LiveKit themselves is measured by trackWanPresence and must not be reported here. `seconds: 0` only reads.
+ */
+app.post('/usage', (req, res) => {
+  const user = getAuthenticatedUser(String(req.headers.authorization ?? ''));
+  if (!user) return res.status(401).json({ error: 'Session expired' });
+  const seconds = Number(req.body?.seconds);
+  if (!Number.isFinite(seconds) || seconds < 0) {
+    return res.status(400).json({ error: 'seconds must be a non-negative number' });
+  }
+  try {
+    if (user.tier === 'free' && seconds > 0) addWanUsage(user.username, Math.min(Math.round(seconds), FREE_WAN_SEC));
+  } catch (err) {
+    return res.status(500).json({ error: (err as Error).message });
+  }
+  const current = loadUsers().get(user.username.toLowerCase()) ?? user;
+  return res.json({ tier: current.tier, wanUsedSec: wanUsedToday(current), wanRemainingSec: wanRemaining(current) });
 });
 
 app.post('/token', async (req, res) => {
-  const authenticatedUser = getAuthenticatedUser(String(req.headers.authorization ?? ''));
-  if (!authenticatedUser) return res.status(401).json({ error: 'Account removed or session expired. Please log in again.' });
+  const user = getAuthenticatedUser(String(req.headers.authorization ?? ''));
+  if (!user) return res.status(401).json({ error: 'Account removed or session expired. Please log in again.' });
 
   const roomName = String(req.body?.roomName ?? '').trim();
   const pin = String(req.body?.pin ?? '').trim();
@@ -184,6 +310,9 @@ app.post('/token', async (req, res) => {
   if (!roomName) return res.status(400).json({ error: 'Room name is required' });
 
   const key = roomName.toLowerCase();
+  const isFree = user.tier === 'free';
+  if (isFree && mode === 'create') return res.status(403).json({ error: 'Creating channels needs ProxChat Pro.' });
+  if (isFree && !isFreeChannel(key)) return res.status(403).json({ error: 'Free accounts can join Alpha and Bravo only.' });
 
   try {
     await syncRoomsFromLiveKit();
@@ -196,27 +325,53 @@ app.post('/token', async (req, res) => {
       if (requiredPin !== undefined && requiredPin !== pin) {
         return res.status(403).json({ error: `PIN required or incorrect for channel "${canonicalName}".` });
       }
+      if (isFree) {
+        const current = loadUsers().get(user.username.toLowerCase()) ?? user;
+        if ((wanRemaining(current) ?? 1) <= 0) {
+          return res.status(403).json({ error: 'Your 30 free WAN minutes for today are used up. The BLE mesh still works.' });
+        }
+        if (!takeFreeSeat(user.username, key)) {
+          return res.status(403).json({ error: `${canonicalName} already has ${MAX_FREE_PER_CHANNEL} Free devices.` });
+        }
+      }
       if (existing.permanent) {
         await roomService.createRoom({ name: canonicalName, emptyTimeout: 300 }).catch(() => {});
       }
     }
 
     if (mode === 'create') {
-      if (existing) return res.status(409).json({ error: `Channel "${canonicalName}" already exists. Use Join instead.` });
-      await roomService.createRoom({ name: roomName, emptyTimeout: 60 });
+      const exists = `Channel "${canonicalName}" already exists. Use Join instead.`;
+      if (existing) return res.status(409).json({ error: exists });
+      // ':' and line breaks are the separators of channels.txt, '#' marks a comment.
+      if (roomName.length > 40 || /^#|[:\x00-\x1f\x7f]/.test(roomName)) {
+        return res.status(400).json({ error: 'Invalid channel name' });
+      }
+      if (pin.length > 16 || /[:\x00-\x1f\x7f]/.test(pin)) return res.status(400).json({ error: 'Invalid PIN' });
+      let refusal = '';
+      updateChannels((channels) => {
+        const self = user.username.toLowerCase();
+        const owned = Array.from(channels.values()).filter((c) => c.owner.toLowerCase() === self).length;
+        if (channels.has(key)) refusal = exists;
+        else if (owned >= MAX_OWNED_CHANNELS) refusal = `You already own ${MAX_OWNED_CHANNELS} channels.`;
+        else channels.set(key, { name: roomName, pin, owner: user.username });
+      });
+      if (refusal) return res.status(refusal === exists ? 409 : 403).json({ error: refusal });
       if (pin.length > 0) channelPins.set(key, pin);
       else channelPins.delete(key);
       roomCache.set(key, {
         name: roomName,
         numParticipants: 1,
-        participants: [authenticatedUser],
+        participants: [user.username],
+        freeParticipants: [],
         hasPin: pin.length > 0,
-        permanent: false,
+        permanent: true,
         createdAt: Date.now(),
       });
+      await roomService.createRoom({ name: roomName, emptyTimeout: 300 });
     }
 
-    const at = new AccessToken(API_KEY, API_SECRET, { identity: authenticatedUser });
+    // Free tokens are short-lived so a kept one cannot sidestep the seat and quota checks above.
+    const at = new AccessToken(API_KEY, API_SECRET, { identity: user.username, ...(isFree ? { ttl: '2m' } : {}) });
     at.addGrant({ roomJoin: true, room: canonicalName, canPublish: true, canSubscribe: true });
     return res.json({ token: await at.toJwt(), hasPin: channelPins.has(key) });
   } catch (err) {
@@ -224,9 +379,44 @@ app.post('/token', async (req, res) => {
   }
 });
 
+/**
+ * Option A: a device with WAN carries the channel of a pro user who has none. Only the pro user's session is
+ * checked; the carrier stays anonymous and its own quota is untouched. Voice travels as data packets, so the
+ * grant allows no tracks to be published.
+ */
+app.post('/proxy-token', async (req, res) => {
+  const t2 = sessionUser(String(req.body?.t2AuthToken ?? ''));
+  if (!t2) return res.status(401).json({ error: 'Pro session expired' });
+  if (t2.tier !== 'pro') return res.status(403).json({ error: 'WAN proxy needs a Pro account' });
+
+  const roomName = String(req.body?.roomName ?? '').trim();
+  const pin = String(req.body?.pin ?? '').trim();
+  if (!roomName) return res.status(400).json({ error: 'Room name is required' });
+  const key = roomName.toLowerCase();
+
+  try {
+    await syncRoomsFromLiveKit();
+    const existing = roomCache.get(key);
+    if (!existing) return res.status(404).json({ error: `Channel "${roomName}" does not exist.` });
+    const requiredPin = channelPins.get(key);
+    if (requiredPin !== undefined && requiredPin !== pin) {
+      return res.status(403).json({ error: `PIN required or incorrect for channel "${existing.name}".` });
+    }
+    if (existing.permanent) {
+      await roomService.createRoom({ name: existing.name, emptyTimeout: 300 }).catch(() => {});
+    }
+    const identity = `${PROXY_PREFIX}${t2.username}`;
+    const at = new AccessToken(API_KEY, API_SECRET, { identity, ttl: '2m' });
+    at.addGrant({ roomJoin: true, room: existing.name, canPublish: false, canPublishData: true, canSubscribe: true });
+    return res.json({ token: await at.toJwt(), identity, username: t2.username, roomName: existing.name });
+  } catch (err) {
+    return res.status(500).json({ error: (err as Error).message });
+  }
+});
+
 app.post('/mute-track', async (req, res) => {
-  const authenticatedUser = getAuthenticatedUser(String(req.headers.authorization ?? ''));
-  if (!authenticatedUser) return res.status(401).json({ error: 'Session expired' });
+  const user = getAuthenticatedUser(String(req.headers.authorization ?? ''));
+  if (!user) return res.status(401).json({ error: 'Session expired' });
 
   const roomName = String(req.body?.roomName ?? '').trim();
   const trackSid = String(req.body?.trackSid ?? '').trim();
@@ -234,7 +424,7 @@ app.post('/mute-track', async (req, res) => {
   if (!roomName || !trackSid) return res.status(400).json({ error: 'roomName and trackSid are required' });
 
   try {
-    await roomService.mutePublishedTrack(roomName, authenticatedUser, trackSid, muted);
+    await roomService.mutePublishedTrack(roomName, user.username, trackSid, muted);
     return res.json({ ok: true, muted });
   } catch (err) {
     return res.status(500).json({ error: (err as Error).message });
@@ -246,15 +436,30 @@ app.get('/rooms', async (_req, res) => {
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   res.setHeader('Pragma', 'no-cache');
   res.json({
-    rooms: Array.from(roomCache.values()).map(({ name, numParticipants, participants, hasPin, permanent }) => ({
+    rooms: Array.from(roomCache.values()).map(({ name, numParticipants, participants, freeParticipants, hasPin, permanent }) => ({
       name,
       numParticipants,
       participants,
+      freeCount: freeParticipants.length,
       hasPin,
       permanent,
     })),
   });
 });
 
-registerAdminRoutes(app, { whitelistPath: WHITELIST_PATH, channelsPath: CHANNELS_PATH, roomService, activeSessions, channelPins, getRoomsSnapshot: async () => { await syncRoomsFromLiveKit(); return Array.from(roomCache.values()); }, loadWhitelistUsers, loadPermanentChannels });
+try {
+  updateChannels(() => {}); // writes Alpha and Bravo if they are missing
+} catch (err) {
+  console.error('Failed to seed channels.txt:', err);
+}
+
+registerAdminRoutes(app, {
+  roomService,
+  activeSessions,
+  channelPins,
+  getRoomsSnapshot: async () => {
+    await syncRoomsFromLiveKit();
+    return Array.from(roomCache.values());
+  },
+});
 app.listen(3001, '0.0.0.0', () => console.log('Token server running on 0.0.0.0:3001'));
