@@ -1,4 +1,5 @@
-﻿import express from 'express';
+﻿import { registerAdminRoutes } from './admin';
+import express from 'express';
 import cors from 'cors';
 import crypto from 'crypto';
 import fs from 'fs';
@@ -255,4 +256,5 @@ app.get('/rooms', async (_req, res) => {
   });
 });
 
+registerAdminRoutes(app, { whitelistPath: WHITELIST_PATH, channelsPath: CHANNELS_PATH, roomService, activeSessions, channelPins, getRoomsSnapshot: async () => { await syncRoomsFromLiveKit(); return Array.from(roomCache.values()); }, loadWhitelistUsers, loadPermanentChannels });
 app.listen(3001, '0.0.0.0', () => console.log('Token server running on 0.0.0.0:3001'));
