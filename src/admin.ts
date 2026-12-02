@@ -33,7 +33,8 @@ export function registerAdminRoutes(app: express.Express, deps: any) {
       ? next()
       : res.status(401).json({ error: 'Invalid admin key' });
 
-  app.get('/', async (_req, res) => {
+  app.get('/', (_req, res) => res.redirect('/admin'));
+  app.get('/health', async (_req, res) => {
     const rooms = await deps.getRoomsSnapshot().catch(() => []);
     res.json({
       service: 'ProxNode Cloud Gateway',
