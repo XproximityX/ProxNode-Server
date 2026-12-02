@@ -8,61 +8,177 @@ const getAdminKey = () =>
   (fs.existsSync(ADMIN_KEY_PATH) ? fs.readFileSync(ADMIN_KEY_PATH, 'utf8').trim() : '') ||
   'proxnode-admin-2026';
 
-export const ADMIN_HTML = `<!doctype html><html><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>ProxNode Admin</title>
-<style>*{box-sizing:border-box;font-family:system-ui,sans-serif}body{background:#000;color:#fff;max-width:900px;margin:auto;padding:20px}.card{background:#111;border:1px solid #27272a;border-radius:12px;padding:16px;margin-bottom:16px}.row{display:flex;gap:8px;margin-bottom:10px}input{background:#18181b;border:1px solid #3f3f46;color:#fff;padding:8px;border-radius:8px;width:100%}button{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:8px 14px;font-weight:600;cursor:pointer}.del{background:#dc2626;padding:4px 10px;font-size:12px}.item{display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid #222}</style></head><body>
-<div id="login" class="card" style="max-width:380px;margin:60px auto"><h2>ProxNode Server Manager</h2><div class="row"><input id="k" type="password" placeholder="Admin key" onkeydown="if(event.key==='Enter')unlock()"/><button onclick="unlock()">Unlock</button></div><div id="err" style="color:#f87171;font-size:13px"></div></div>
-<div id="ui" style="display:none"><div style="display:flex;justify-content:space-between;align-items:center"><h2>ProxNode Gateway</h2><button onclick="localStorage.removeItem('pk');location.reload()">Lock</button></div><p id="st" style="color:#a1a1aa"></p>
-<div class="card"><h3>Channels</h3><div class="row"><input id="cn" placeholder="Channel name"/><input id="cp" placeholder="PIN (opt)" style="max-width:110px"/><button onclick="addC()">Add</button></div><div id="cl"></div></div>
-<div class="card"><h3>Users</h3><div class="row"><input id="un" placeholder="Username"/><input id="up" placeholder="Password"/><button onclick="addU()">Save</button></div><div id="ul"></div></div></div>
+export const ADMIN_HTML = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>ProxNode Admin</title>
+<style>
+*{box-sizing:border-box;font-family:system-ui,sans-serif}
+body{background:#000;color:#fff;max-width:900px;margin:auto;padding:20px}
+.card{background:#111;border:1px solid #27272a;border-radius:12px;padding:16px;margin-bottom:16px}
+.row{display:flex;gap:8px;margin-bottom:10px}
+input{background:#18181b;border:1px solid #3f3f46;color:#fff;padding:8px;border-radius:8px;width:100%}
+button{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:8px 14px;font-weight:600;cursor:pointer}
+.del{background:#dc2626;padding:4px 10px;font-size:12px}
+.item{display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid #222}
+</style>
+</head>
+<body>
+<div id="login" class="card" style="max-width:380px;margin:60px auto">
+  <h2>ProxNode Server Manager</h2>
+  <div class="row">
+    <input id="k" type="password" placeholder="Admin key"/>
+    <button id="unlockBtn">Unlock</button>
+  </div>
+  <div id="err" style="color:#f87171;font-size:13px"></div>
+</div>
+<div id="ui" style="display:none">
+  <div style="display:flex;justify-content:space-between;align-items:center">
+    <h2>ProxNode Gateway</h2>
+    <button id="lockBtn">Lock</button>
+  </div>
+  <p id="st" style="color:#a1a1aa"></p>
+  <div class="card">
+    <h3>Channels</h3>
+    <div class="row">
+      <input id="cn" placeholder="Channel name"/>
+      <input id="cp" placeholder="PIN (opt)" style="max-width:110px"/>
+      <button id="addCBtn">Add</button>
+    </div>
+    <div id="cl"></div>
+  </div>
+  <div class="card">
+    <h3>Users</h3>
+    <div class="row">
+      <input id="un" placeholder="Username"/>
+      <input id="up" placeholder="Password"/>
+      <button id="addUBtn">Save</button>
+    </div>
+    <div id="ul"></div>
+  </div>
+</div>
 <script>
-let k = localStorage.getItem('pk') || '';
-function api(p, o) {
-  return fetch(p, Object.assign({ headers: { 'Content-Type': 'application/json', 'x-admin-key': k } }, o || {}))
-    .then(async function(r) {
-      var d = await r.json().catch(function() { return {}; });
-      if (!r.ok) throw new Error(d.error || r.statusText);
-      return d;
-    });
-}
-async function unlock() {
-  k = document.getElementById('k').value.trim();
-  document.getElementById('err').textContent = '';
-  try {
-    await load();
-    localStorage.setItem('pk', k);
-    document.getElementById('login').style.display = 'none';
-    document.getElementById('ui').style.display = 'block';
-  } catch (e) {
-    document.getElementById('err').textContent = e.message || 'Unlock failed';
+(function () {
+  var adminKey = localStorage.getItem('pk') || '';
+
+  function esc(s) {
+    return String(s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
   }
-}
-async function load() {
-  var s = await api('/admin/api/state');
-  document.getElementById('st').textContent = 'Uptime: ' + Math.floor(s.uptimeSeconds / 60) + 'm | Active Sessions: ' + s.activeSessions;
-  document.getElementById('cl').innerHTML = s.rooms.map(function(r) {
-    return '<div class="item"><div><b>' + r.name + '</b> (' + r.numParticipants + ') ' + (r.permanent ? '[PERM]' : '') +
-      '</div><div><button onclick="closeRoom(\'' + encodeURIComponent(r.name) + '\')">Reset</button> ' +
-      (r.permanent ? '<button class="del" onclick="delChan(\'' + encodeURIComponent(r.name) + '\')">Del</button>' : '') + '</div></div>';
-  }).join('');
-  document.getElementById('ul').innerHTML = s.users.map(function(u) {
-    return '<div class="item"><div><b>' + u.username + '</b> ' + (u.online ? '[ONLINE]' : '') +
-      '</div><button class="del" onclick="delUser(\'' + encodeURIComponent(u.username) + '\')">Remove</button></div>';
-  }).join('');
-}
-function closeRoom(n) { api('/admin/api/rooms/' + n + '/close', { method: 'POST' }).then(load); }
-function delChan(n) { api('/admin/api/channels/' + n, { method: 'DELETE' }).then(load); }
-function delUser(n) { api('/admin/api/users/' + n, { method: 'DELETE' }).then(load); }
-function addU() {
-  api('/admin/api/users', { method: 'POST', body: JSON.stringify({ username: document.getElementById('un').value, password: document.getElementById('up').value }) })
-    .then(function() { document.getElementById('un').value = ''; document.getElementById('up').value = ''; load(); });
-}
-function addC() {
-  api('/admin/api/channels', { method: 'POST', body: JSON.stringify({ name: document.getElementById('cn').value, pin: document.getElementById('cp').value }) })
-    .then(function() { document.getElementById('cn').value = ''; document.getElementById('cp').value = ''; load(); });
-}
-if (k) { document.getElementById('k').value = k; unlock(); }
-setInterval(function() { if (document.getElementById('ui').style.display !== 'none') load().catch(function() {}); }, 5000);
-</script></body></html>`;
+
+  function api(path, opts) {
+    return fetch(path, Object.assign(
+      { headers: { 'Content-Type': 'application/json', 'x-admin-key': adminKey } },
+      opts || {}
+    )).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (d) {
+        if (!r.ok) throw new Error(d.error || r.statusText);
+        return d;
+      });
+    });
+  }
+
+  function load() {
+    return api('/admin/api/state').then(function (s) {
+      document.getElementById('st').textContent =
+        'Uptime: ' + Math.floor(s.uptimeSeconds / 60) + 'm | Active Sessions: ' + s.activeSessions;
+
+      document.getElementById('cl').innerHTML = s.rooms.map(function (r) {
+        return '<div class="item"><div><b>' + esc(r.name) + '</b> (' + r.numParticipants + ') ' +
+          (r.permanent ? '[PERM]' : '') + '</div><div>' +
+          '<button data-action="reset" data-name="' + esc(r.name) + '">Reset</button> ' +
+          (r.permanent ? '<button class="del" data-action="delchan" data-name="' + esc(r.name) + '">Del</button>' : '') +
+          '</div></div>';
+      }).join('');
+
+      document.getElementById('ul').innerHTML = s.users.map(function (u) {
+        return '<div class="item"><div><b>' + esc(u.username) + '</b> ' +
+          (u.online ? '[ONLINE]' : '') + '</div>' +
+          '<button class="del" data-action="deluser" data-name="' + esc(u.username) + '">Remove</button></div>';
+      }).join('');
+    });
+  }
+
+  function unlock() {
+    adminKey = document.getElementById('k').value.trim();
+    document.getElementById('err').textContent = '';
+    load().then(function () {
+      localStorage.setItem('pk', adminKey);
+      document.getElementById('login').style.display = 'none';
+      document.getElementById('ui').style.display = '';
+    }).catch(function (e) {
+      document.getElementById('err').textContent = e.message || 'Unlock failed';
+    });
+  }
+
+  document.getElementById('unlockBtn').addEventListener('click', unlock);
+  document.getElementById('k').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') unlock();
+  });
+
+  document.getElementById('lockBtn').addEventListener('click', function () {
+    localStorage.removeItem('pk');
+    location.reload();
+  });
+
+  document.getElementById('addCBtn').addEventListener('click', function () {
+    api('/admin/api/channels', {
+      method: 'POST',
+      body: JSON.stringify({ name: document.getElementById('cn').value, pin: document.getElementById('cp').value })
+    }).then(function () {
+      document.getElementById('cn').value = '';
+      document.getElementById('cp').value = '';
+      load();
+    });
+  });
+
+  document.getElementById('addUBtn').addEventListener('click', function () {
+    api('/admin/api/users', {
+      method: 'POST',
+      body: JSON.stringify({ username: document.getElementById('un').value, password: document.getElementById('up').value })
+    }).then(function () {
+      document.getElementById('un').value = '';
+      document.getElementById('up').value = '';
+      load();
+    });
+  });
+
+  document.getElementById('cl').addEventListener('click', function (e) {
+    var btn = e.target.closest('[data-action]');
+    if (!btn) return;
+    var name = encodeURIComponent(btn.dataset.name);
+    if (btn.dataset.action === 'reset') {
+      api('/admin/api/rooms/' + name + '/close', { method: 'POST' }).then(load);
+    } else if (btn.dataset.action === 'delchan') {
+      api('/admin/api/channels/' + name, { method: 'DELETE' }).then(load);
+    }
+  });
+
+  document.getElementById('ul').addEventListener('click', function (e) {
+    var btn = e.target.closest('[data-action]');
+    if (!btn) return;
+    if (btn.dataset.action === 'deluser') {
+      api('/admin/api/users/' + encodeURIComponent(btn.dataset.name), { method: 'DELETE' }).then(load);
+    }
+  });
+
+  if (adminKey) {
+    document.getElementById('k').value = adminKey;
+    unlock();
+  }
+
+  setInterval(function () {
+    if (document.getElementById('ui').style.display !== 'none') load().catch(function () {});
+  }, 5000);
+}());
+</script>
+</body>
+</html>`;
 
 export function registerAdminRoutes(app: express.Express, deps: any) {
   const startTime = Date.now();
