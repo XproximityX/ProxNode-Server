@@ -55,7 +55,7 @@ function failed(key: string, message: string): never {
 }
 
 
-function uniqueAccountId(users: Map<string, UserRecord>): string {
+export function uniqueAccountId(users: Map<string, UserRecord>): string {
   let id = newAccountId();
   while (findUser(users, id)) id = newAccountId();
   return id;

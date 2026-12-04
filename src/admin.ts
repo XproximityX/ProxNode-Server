@@ -13,7 +13,8 @@ import {
   updateUsers,
   wanUsedToday,
 } from './store';
-import { MAX_DEVICES, MONTHLY_MS, hashPin } from './accounts';
+import { MAX_DEVICES, MONTHLY_MS, PlanType, hashPin } from './accounts';
+import { uniqueAccountId } from './auth';
 import { BillingError, applyPlan, createVouchers, isPaidPlan, unusedVouchers } from './billing';
 
 const ADMIN_KEY_PATH = path.resolve(__dirname, '..', 'admin.key');
@@ -35,10 +36,14 @@ body{background:#000;color:#fff;max-width:900px;margin:auto;padding:20px}
 input{background:#18181b;border:1px solid #3f3f46;color:#fff;padding:8px;border-radius:8px;width:100%}
 button{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:8px 14px;font-weight:600;cursor:pointer}
 .del{background:#dc2626;padding:4px 10px;font-size:12px}
-.tier{padding:4px 10px;font-size:12px;min-width:104px}
-.free{background:#3f3f46}
-.pro{background:#16a34a}
-.monthly{background:#0d9488}
+.tiers{display:flex}
+.tier{padding:4px 10px;font-size:12px;border-radius:0;background:#18181b;color:#a1a1aa;border:1px solid #3f3f46}
+.tier:first-child{border-radius:8px 0 0 8px}
+.tier:last-child{border-radius:0 8px 8px 0}
+.tier.on{color:#fff;opacity:1;cursor:default}
+.tier.on.free{background:#52525b}
+.tier.on.pro{background:#16a34a}
+.tier.on.monthly{background:#0d9488}
 .quota{background:#b45309;padding:4px 10px;font-size:12px}
 button:disabled{opacity:.5;cursor:wait}
 .acts{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
@@ -77,7 +82,7 @@ select{background:#18181b;border:1px solid #3f3f46;color:#fff;padding:8px;border
   <div class="card">
     <h3>Generate Voucher</h3>
     <div class="row">
-      <select id="vp"><option value="MONTHLY">MONTHLY</option><option value="LIFETIME">LIFETIME</option></select>
+      <select id="vp"><option value="MONTHLY">T2 PRO</option><option value="LIFETIME">T2 LIFETIME</option></select>
       <input id="vn" type="number" min="1" max="50" value="1" style="max-width:90px"/>
       <button id="vBtn">Generate</button>
     </div>
@@ -134,7 +139,7 @@ select{background:#18181b;border:1px solid #3f3f46;color:#fff;padding:8px;border
 
       freeWanMinutes = s.freeWanMinutes;
       document.getElementById('vc').textContent = 'Unused codes: ' + s.vouchers.length +
-        s.vouchers.slice(0, 10).map(function (v) { return ' | ' + v.code + ' ' + v.plan; }).join('');
+        s.vouchers.slice(0, 10).map(function (v) { return ' | ' + v.code + ' ' + labels[v.plan]; }).join('');
       // A click in flight keeps its row as it is: the 5 s refresh must not re-enable a pending button.
       if (busy) return;
       document.getElementById('ul').innerHTML = s.users.map(userRow).join('');
@@ -143,19 +148,22 @@ select{background:#18181b;border:1px solid #3f3f46;color:#fff;padding:8px;border
 
   var freeWanMinutes = 30;
   var busy = 0;
+  var labels = { FREE: 'T1 FREE', MONTHLY: 'T2 PRO', LIFETIME: 'T2 LIFETIME' };
+  var cls = { FREE: 'free', MONTHLY: 'monthly', LIFETIME: 'pro' };
 
   function userRow(u) {
     var isFree = u.tier === 'free';
     var used = Math.floor(u.wanUsedSec / 60);
     var name = esc(u.username);
-    var labels = { FREE: 'T1 FREE', MONTHLY: 'T2 MONTHLY', LIFETIME: 'T2 LIFETIME' };
-    // A users.txt account without a PX record has no monthly plan.
-    var next = { FREE: u.accountId ? 'MONTHLY' : 'LIFETIME', MONTHLY: 'LIFETIME', LIFETIME: 'FREE' };
-    var cls = { FREE: 'free', MONTHLY: 'monthly', LIFETIME: 'pro' };
+    var tiers = Object.keys(labels).map(function (plan) {
+      var on = plan === u.planType;
+      return '<button class="tier ' + (on ? 'on ' + cls[plan] + '" data-off="1" disabled aria-pressed="true"' : '" aria-pressed="false"') +
+        ' data-action="tier" data-plan="' + plan + '" data-name="' + name + '">' + labels[plan] + '</button>';
+    }).join('');
     return '<div class="item" data-user="' + name + '"><div><b>' + name + '</b> ' +
       (u.online ? '[ONLINE] ' : '') +
       '<span class="meta">' +
-      (u.accountId ? esc(u.accountId) : 'no account ID') + ' · ' + u.planType + ' · ' +
+      (u.accountId ? esc(u.accountId) : 'no account ID') + ' · ' + labels[u.planType] + ' · ' +
       (u.accountId ? u.devices + '/' + u.maxDevices + ' devices · ' : '') +
       (u.planType === 'MONTHLY' ? 'expires ' + new Date(u.tierExpiresAt).toISOString().slice(0, 10) + ' · ' : '') +
       (u.planType === 'LIFETIME' ? 'no expiry · ' : '') +
@@ -163,8 +171,7 @@ select{background:#18181b;border:1px solid #3f3f46;color:#fff;padding:8px;border
         ? 'WAN ' + used + 'm / ' + freeWanMinutes + 'm (' + Math.max(0, freeWanMinutes - used) + 'm left)'
         : 'WAN unlimited' + (used ? ' (' + used + 'm used today)' : '')) +
       '</span></div><div class="acts">' +
-      '<button class="tier ' + cls[u.planType] + '" title="Switch to ' + labels[next[u.planType]] +
-      '" data-action="tier" data-name="' + name + '">' + labels[u.planType] + '</button>' +
+      '<span class="tiers">' + tiers + '</span>' +
       '<button class="quota" title="Set WAN use for today back to 0 (' + freeWanMinutes + ' minutes left)" ' +
       'data-action="quota" data-name="' + name + '">Reset ' + freeWanMinutes + 'm</button>' +
       (u.accountId
@@ -176,14 +183,14 @@ select{background:#18181b;border:1px solid #3f3f46;color:#fff;padding:8px;border
   }
 
   /** Disables the row while the request runs, swaps in the row the server returns, then refreshes everything. */
-  function userAction(btn, path, method, confirmText) {
+  function userAction(btn, path, method, confirmText, body) {
     if (confirmText && !confirm(confirmText)) return;
     var row = btn.closest('.item');
     var buttons = row ? row.querySelectorAll('button') : [btn];
     Array.prototype.forEach.call(buttons, function (b) { b.disabled = true; });
     document.getElementById('msg').textContent = '';
     busy++;
-    api(path, { method: method }).then(function (d) {
+    api(path, { method: method, body: body && JSON.stringify(body) }).then(function (d) {
       if (d && d.user && row) row.outerHTML = userRow(d.user);
     }).catch(function (e) {
       document.getElementById('msg').textContent = e.message || 'Request failed';
@@ -266,7 +273,7 @@ select{background:#18181b;border:1px solid #3f3f46;color:#fff;padding:8px;border
     if (!btn || btn.disabled) return;
     var base = '/admin/api/users/' + encodeURIComponent(btn.dataset.name);
     if (btn.dataset.action === 'tier') {
-      userAction(btn, base + '/tier', 'POST');
+      userAction(btn, base + '/tier', 'POST', '', { planType: btn.dataset.plan });
     } else if (btn.dataset.action === 'quota') {
       userAction(btn, base + '/wan-reset', 'POST');
     } else if (btn.dataset.action === 'extend') {
@@ -377,22 +384,38 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
     res.json({ ok: true });
   });
 
-  /** T1 FREE -> T2 MONTHLY (35 days) -> T2 LIFETIME -> T1 FREE. Takes effect on the user's next request: every check reads users.txt. */
+  /**
+   * Sets { planType }; without one, cycles T1 FREE -> T2 PRO (MONTHLY, 35 days) -> T2 LIFETIME -> T1 FREE.
+   * Takes effect on the user's next request: every check reads users.txt.
+   */
   app.post('/admin/api/users/:u/tier', auth, (req, res) => {
+    const wanted: unknown = req.body?.planType;
+    if (wanted !== undefined && wanted !== 'FREE' && wanted !== 'MONTHLY' && wanted !== 'LIFETIME') {
+      return res.status(400).json({ error: 'Choose T1 FREE, T2 PRO or T2 LIFETIME' });
+    }
     let updated: UserRecord | null = null;
     updateUsers((users) => {
       const user = users.get(String(req.params.u ?? '').toLowerCase());
       if (!user) return;
       const plan = planOf(user);
-      const next = plan === 'FREE' ? 'MONTHLY' : plan === 'MONTHLY' ? 'LIFETIME' : 'FREE';
+      const next: PlanType = wanted ?? (plan === 'FREE' ? 'MONTHLY' : plan === 'MONTHLY' ? 'LIFETIME' : 'FREE');
       user.tier = next === 'FREE' ? 'free' : 'pro';
-      // A users.txt account that never signed in through /auth has no record to hold a monthly plan.
-      if (!user.account) {
-        user.tier = plan === 'FREE' ? 'pro' : 'free';
-        return void (updated = { ...user });
+      // A users.txt account that never signed in through /auth needs a record to hold a monthly expiry.
+      if (!user.account && next === 'MONTHLY') {
+        user.account = {
+          accountId: uniqueAccountId(users),
+          callsign: user.username,
+          pinHash: hashPin(user.password),
+          recoveryKeyHash: '',
+          planType: next,
+          tierExpiresAt: 0,
+          boundDevices: [],
+        };
       }
-      user.account.planType = next;
-      user.account.tierExpiresAt = next === 'MONTHLY' ? Date.now() + MONTHLY_MS : 0;
+      if (user.account) {
+        user.account.planType = next;
+        user.account.tierExpiresAt = next === 'MONTHLY' ? Date.now() + MONTHLY_MS : 0;
+      }
       updated = { ...user };
     });
     const u = updated as UserRecord | null;
@@ -447,7 +470,7 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
     const plan = req.body?.plan;
     const count = Number(req.body?.count ?? 1);
     if (!isPaidPlan(plan) || !Number.isInteger(count) || count < 1 || count > 50) {
-      return res.status(400).json({ error: 'Choose MONTHLY or LIFETIME and 1-50 codes' });
+      return res.status(400).json({ error: 'Choose T2 PRO or T2 LIFETIME and 1-50 codes' });
     }
     return res.json({ ok: true, codes: createVouchers(plan, count) });
   });
