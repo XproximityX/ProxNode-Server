@@ -29,6 +29,7 @@ import {
   emptyRetentionHours,
   lookupServer,
   ownedServerNames,
+  ownedView,
   publicView,
   purgeExpired,
   touchRooms,
@@ -501,16 +502,21 @@ app.get('/rooms', async (req, res) => {
   } catch (err) {
     console.error('Failed to read revocations.json:', err);
   }
-  // Unlisted channels are named only to the people inside them.
+  // Unlisted channels are named only to their owner and the people inside them.
   const tree = treeRooms();
   const self = user?.username.toLowerCase();
-  const visible = Array.from(roomCache.entries()).filter(([key, room]) =>
-    tree.get(key)?.server.visibility !== 'unlisted' || room.participants.some((p) => p.toLowerCase() === self));
+  const visible = Array.from(roomCache.entries()).filter(([key, room]) => {
+    const server = tree.get(key)?.server;
+    if (server?.visibility !== 'unlisted') return true;
+    if (user?.tier === 'pro' && server.createdBy.toLowerCase() === self) return true;
+    return room.participants.some((p) => p.toLowerCase() === self);
+  });
   res.json({
     revocations,
     ...(user?.tier === 'pro' ? {
       servers: browseView(activeCount),
       ownedServers: ownedServerNames(user.username),
+      myServers: ownedView(user.username, activeCount),
       emptyRetentionHours: emptyRetentionHours(),
     } : {}),
     ...(user ? { tier: user.tier, wanRemainingSec: wanRemaining(user) } : {}),

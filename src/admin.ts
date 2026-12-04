@@ -20,8 +20,10 @@ import { BillingError, applyPlan, createVouchers, isPaidPlan, revokeVoucher, unu
 import { auditUpgrade, readAudit } from './audit';
 import {
   TreeError,
+  addSubChannel,
   adminView,
   clashesOnMesh,
+  createServer,
   emptyRetentionHours,
   isUserServer,
   listServers,
@@ -175,6 +177,35 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
       deps.channelPins.delete(name.toLowerCase());
       return deps.roomService.deleteRoom(name).catch(() => {});
     }));
+
+  /** The whole tree with PINs and owners, and who is in each room. `/channels` is the same list. */
+  app.get(['/admin/api/servers', '/admin/api/channels'], auth, async (_req, res) => {
+    const rooms = await deps.getRoomsSnapshot().catch(() => []);
+    res.json({ servers: adminView(deps.activeCount), rooms });
+  });
+
+  app.post('/admin/api/servers', auth, async (req, res) => {
+    await deps.getRoomsSnapshot().catch(() => []);
+    const wanted = String(req.body?.owner ?? '').trim();
+    const owner = wanted ? loadUsers().get(wanted.toLowerCase())?.username : '';
+    if (owner === undefined) return res.status(404).json({ error: `No user "${wanted}"` });
+    try {
+      const server = createServer(req.body ?? {}, owner, deps.takenNames(), true);
+      return res.json({ ok: true, id: server.id });
+    } catch (err) {
+      return treeFailure(res, err);
+    }
+  });
+
+  app.post('/admin/api/servers/:id/subchannels', auth, async (req, res) => {
+    await deps.getRoomsSnapshot().catch(() => []);
+    try {
+      addSubChannel(String(req.params.id), req.body?.name, '', null, deps.takenNames());
+      return res.json({ ok: true });
+    } catch (err) {
+      return treeFailure(res, err);
+    }
+  });
 
   app.delete('/admin/api/servers/:id', auth, async (req, res) => {
     const server = listServers().find((s) => s.id === String(req.params.id));

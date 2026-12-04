@@ -13,6 +13,8 @@ const CONFIG_PATH = path.resolve(__dirname, '..', 'server-config.json');
 
 export const CATEGORIES = ['Industrial & Trades', 'Off-Grid & Prep', 'Outdoor & Marine', 'General', 'Corporate'] as const;
 export type Category = (typeof CATEGORIES)[number];
+/** 'Corporate' is kept for servers that already have it, but no new one can be put there. */
+export const NEW_CATEGORIES: readonly Category[] = CATEGORIES.filter((c) => c !== 'Corporate');
 export type Visibility = 'public' | 'unlisted';
 
 export const MAIN = 'Main';
@@ -31,6 +33,8 @@ const MAX_SUB_NAME = 24;
 const MAX_ROOM_KEY = 40;
 /** The mesh carries this many bytes of a channel name, and keys PIN tags by them. */
 const WIRE_BYTES = 24;
+/** Longer, and "name / sub" is cut off before the sub-channel name starts: no sub-channel could ever be added. */
+const MAX_SERVER_NAME_BYTES = WIRE_BYTES - ' / '.length - 1;
 /** Activity alone is written at most this often. */
 const ACTIVITY_WRITE_MS = 60_000;
 
@@ -257,6 +261,14 @@ export function ownedServerNames(user: string): string[] {
   return listServers().filter((s) => s.createdBy.toLowerCase() === self).map((s) => s.name);
 }
 
+/** This user's own servers with every sub-channel, also when unlisted or hidden from the public tree. */
+export function ownedView(user: string, activeCount: (key: string) => number) {
+  const self = user.toLowerCase();
+  return listServers()
+    .filter((s) => s.createdBy.toLowerCase() === self)
+    .map((s) => publicView(s, s.subChannels, activeCount));
+}
+
 /** Exact server or room name, whether listed or not. */
 export function lookupServer(query: string): VoiceServer | undefined {
   const q = query.trim().toLowerCase();
@@ -297,15 +309,19 @@ export function clashesOnMesh(name: string, taken: Iterable<string>) {
 
 const newId = (prefix: string) => `${prefix}-${crypto.randomBytes(6).toString('hex')}`;
 
-export function createServer(input: Record<string, unknown>, user: string, taken: Iterable<string>): VoiceServer {
+/** `asAdmin`: the Manager may create without an owner. An owner it names is still held to the limit. */
+export function createServer(input: Record<string, unknown>, user: string, taken: Iterable<string>, asAdmin = false): VoiceServer {
   const name = cleanName(input.name, 'Server name', MAX_SERVER_NAME);
-  const category = CATEGORIES.find((c) => c === input.category);
+  if (Buffer.byteLength(name, 'utf8') > MAX_SERVER_NAME_BYTES) {
+    throw new TreeError(400, `Server name is too long for the mesh: ${MAX_SERVER_NAME_BYTES} letters at most`);
+  }
+  const category = NEW_CATEGORIES.find((c) => c === input.category);
   if (!category) throw new TreeError(400, 'Unknown category');
   const visibility = input.visibility;
   if (visibility !== 'public' && visibility !== 'unlisted') throw new TreeError(400, 'Visibility must be public or unlisted');
   const pin = String(input.pin ?? '').trim();
   if (pin && !/^\d{4}$/.test(pin)) throw new TreeError(400, 'The PIN must be 4 digits, or leave it empty');
-  if (ownedServerNames(user).length >= MAX_SERVERS_PER_USER) {
+  if (!(asAdmin && !user) && ownedServerNames(user).length >= MAX_SERVERS_PER_USER) {
     throw new TreeError(403, `Your plan allows ${MAX_SERVERS_PER_USER} server per account.`);
   }
   assertFreeKey(name, taken);
@@ -327,10 +343,11 @@ export function createServer(input: Record<string, unknown>, user: string, taken
   return server;
 }
 
-export function addSubChannel(serverId: string, rawName: unknown, pin: string, user: string, taken: Iterable<string>): VoiceServer {
+/** `user` null is the admin, who needs no PIN. */
+export function addSubChannel(serverId: string, rawName: unknown, pin: string, user: string | null, taken: Iterable<string>): VoiceServer {
   const server = listServers().find((s) => s.id === serverId);
   if (!server) throw new TreeError(404, 'That server no longer exists');
-  if (server.pin && server.pin !== pin) throw new TreeError(403, `PIN required or incorrect for server "${server.name}".`);
+  if (user !== null && server.pin && server.pin !== pin) throw new TreeError(403, `PIN required or incorrect for server "${server.name}".`);
   const name = cleanName(rawName, 'Sub-channel name', MAX_SUB_NAME);
   if (name.toLowerCase() === MAIN.toLowerCase()) throw new TreeError(409, 'Every server already has Main');
   if (server.subChannels.length >= MAX_SUBCHANNELS_PER_SERVER) {
@@ -344,7 +361,8 @@ export function addSubChannel(serverId: string, rawName: unknown, pin: string, u
     stored.push(entry);
   }
   entry.lastActiveAt = now;
-  entry.subChannels.push({ id: newId('sub'), name, permanent: false, createdBy: user, createdAt: now, lastActiveAt: now });
+  const createdBy = user ?? server.createdBy;
+  entry.subChannels.push({ id: newId('sub'), name, permanent: false, createdBy, createdAt: now, lastActiveAt: now });
   save();
   return listServers().find((s) => s.id === serverId)!;
 }
