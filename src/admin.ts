@@ -18,6 +18,17 @@ import { escrowIsReleased, escrowKey, revokeAccount, revokedAccounts, unrevokeAc
 import { uniqueAccountId } from './auth';
 import { BillingError, applyPlan, createVouchers, isPaidPlan, revokeVoucher, unusedVouchers } from './billing';
 import { auditUpgrade, readAudit } from './audit';
+import {
+  TreeError,
+  adminView,
+  clashesOnMesh,
+  emptyRetentionHours,
+  isUserServer,
+  listServers,
+  removeStored,
+  removeSubChannel,
+  setEmptyRetentionHours,
+} from './servers';
 
 const ADMIN_KEY_PATH = path.resolve(__dirname, '..', 'admin.key');
 const getAdminKey = () =>
@@ -57,6 +68,9 @@ interface AdminDeps {
   activeSessions: Map<string, string>;
   channelPins: Map<string, string>;
   getRoomsSnapshot: () => Promise<unknown[]>;
+  /** People in a room (key: lower-case name) at the last sync. */
+  activeCount: (key: string) => number;
+  takenNames: () => string[];
   /** Free-tier LiveKit presence not yet written to users.txt, in seconds (key: lower-case username). */
   wanPendingSec: (user: string) => number;
   /** Drops that unwritten presence, so a quota reset is not undone by the next flush. */
@@ -135,7 +149,57 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
       vouchers: unusedVouchers(),
       revoked: revokedAccounts(),
       rooms,
+      servers: adminView(deps.activeCount),
+      emptyRetentionHours: emptyRetentionHours(),
     });
+  });
+
+  app.get('/admin/api/config', auth, (_req, res) => res.json({ emptyRetentionHours: emptyRetentionHours() }));
+
+  const treeFailure = (res: Response, err: unknown) => {
+    if (err instanceof TreeError) return res.status(err.status).json({ error: err.message });
+    console.error('Server tree change failed:', err);
+    return res.status(500).json({ error: 'Could not save the change' });
+  };
+
+  app.post('/admin/api/config', auth, (req, res) => {
+    try {
+      return res.json({ ok: true, emptyRetentionHours: setEmptyRetentionHours(req.body?.emptyRetentionHours) });
+    } catch (err) {
+      return treeFailure(res, err);
+    }
+  });
+
+  const closeRooms = (names: string[]) =>
+    Promise.all(names.map((name) => {
+      deps.channelPins.delete(name.toLowerCase());
+      return deps.roomService.deleteRoom(name).catch(() => {});
+    }));
+
+  app.delete('/admin/api/servers/:id', auth, async (req, res) => {
+    const server = listServers().find((s) => s.id === String(req.params.id));
+    if (!server) return res.status(404).json({ error: 'Not found' });
+    if (isFreeChannel(server.name)) return res.status(400).json({ error: 'Alpha and Bravo are permanent' });
+    try {
+      let names = removeStored(server.name);
+      if (server.permanent) {
+        updateChannels((channels) => { channels.delete(server.name.toLowerCase()); });
+        names = [...names, server.name];
+      }
+      await closeRooms(names);
+      return res.json({ ok: true });
+    } catch (err) {
+      return treeFailure(res, err);
+    }
+  });
+
+  app.delete('/admin/api/servers/:id/subchannels/:subId', auth, async (req, res) => {
+    try {
+      await closeRooms(removeSubChannel(String(req.params.id), String(req.params.subId)));
+      return res.json({ ok: true });
+    } catch (err) {
+      return treeFailure(res, err);
+    }
   });
 
   app.get('/admin/api/users', auth, (_req, res) => {
@@ -356,6 +420,11 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
     }
     const key = name.toLowerCase();
     if (isFreeChannel(key)) return res.status(400).json({ error: 'Alpha and Bravo are permanent and PIN-free' });
+    if (isUserServer(name)) return res.status(409).json({ error: 'A user server already has that name' });
+    const others = deps.takenNames().filter((n) => n.toLowerCase() !== key);
+    if (name.includes(' / ') || clashesOnMesh(name, others)) {
+      return res.status(409).json({ error: 'That name collides with an existing channel' });
+    }
     updateChannels((channels) => {
       channels.set(key, { name, pin, owner: channels.get(key)?.owner ?? '' });
     });
@@ -371,8 +440,7 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
       roomName = channels.get(t)?.name ?? roomName;
       channels.delete(t);
     });
-    deps.channelPins.delete(t);
-    await deps.roomService.deleteRoom(roomName).catch(() => {});
+    await closeRooms([String(roomName), ...removeStored(t)]);
     res.json({ ok: true });
   });
 

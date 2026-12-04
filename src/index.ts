@@ -20,6 +20,20 @@ import { allowedDevices, leaseKeyPath, leasePublicKey, participantId, usernameOf
 import { heartbeatLease } from './auth';
 import { revocationList } from './escrow';
 import { registerUpgradeRoutes } from './upgrade';
+import {
+  TreeError,
+  VoiceServer,
+  addSubChannel,
+  browseView,
+  clashesOnMesh,
+  createServer,
+  emptyRetentionHours,
+  lookupServer,
+  publicView,
+  purgeExpired,
+  touchRooms,
+  treeRooms,
+} from './servers';
 
 const app = express();
 // Behind Caddy: without this every client shares one address and one registration allowance.
@@ -60,6 +74,29 @@ const wanLive = new Map<string, { last: number; pending: number }>();
 /** Free seats promised by /token whose holder has not shown up in LiveKit yet: user -> seat. */
 const heldSeats = new Map<string, { channel: string; at: number }>();
 const registrations = new Map<string, number[]>();
+
+const activeCount = (key: string) => roomCache.get(key)?.numParticipants ?? 0;
+
+/** PIN of a room: the server tree's, else the one of a channel made through /token. */
+function pinFor(key: string): string | undefined {
+  const ref = treeRooms().get(key);
+  return ref ? ref.server.pin : channelPins.get(key);
+}
+
+/** Every room name in use, for refusing a new one that would collide. */
+function takenNames(): string[] {
+  return [
+    ...Array.from(treeRooms().values(), (r) => r.key),
+    ...Array.from(roomCache.values(), (r) => r.name),
+  ];
+}
+
+/** A live room, or a channel of the tree that is empty right now. */
+function findRoom(key: string): { name: string; permanent: boolean } | undefined {
+  const ref = treeRooms().get(key);
+  if (ref) return { name: ref.key, permanent: true };
+  return roomCache.get(key);
+}
 
 function sessionUser(token: string): UserRecord | null {
   const name = activeSessions.get(token);
@@ -154,6 +191,8 @@ async function syncRoomsFromLiveKit() {
   };
 
   try {
+    const tree = treeRooms();
+    const occupied: string[] = [];
     const lkRooms = await roomService.listRooms();
     const presentFree = new Set<string>();
     let complete = true;
@@ -190,18 +229,26 @@ async function syncRoomsFromLiveKit() {
         complete = false;
       }
       const perm = permChannels.get(key);
+      const ref = tree.get(key);
+      if (names.length > 0) occupied.push(key);
       roomCache.set(key, {
-        name: perm ? perm.name : r.name,
+        name: ref?.key ?? perm?.name ?? r.name,
         numParticipants: names.length,
         participants: names,
         freeParticipants: freeNames,
-        hasPin: channelPins.has(key),
+        hasPin: ref ? Boolean(ref.server.pin) : channelPins.has(key),
         permanent: Boolean(perm),
         createdAt: roomCache.get(key)?.createdAt ?? Date.now(),
       });
     }
     trackWanPresence(presentFree, complete);
-  } catch {}
+    touchRooms(occupied);
+    // A failed participant query would make a busy channel look empty.
+    if (complete) purgeExpired(activeCount);
+  } catch (err) {
+    // LiveKit being down is routine; a failed write of servers.json is not.
+    if ((err as NodeJS.ErrnoException).path) console.error('Failed to update servers.json:', err);
+  }
 
   for (const [key, perm] of permChannels.entries()) {
     if (!liveKeys.has(key)) {
@@ -348,12 +395,12 @@ app.post('/token', async (req, res) => {
 
   try {
     await syncRoomsFromLiveKit();
-    const existing = roomCache.get(key);
+    const existing = findRoom(key);
     const canonicalName = existing ? existing.name : roomName;
 
     if (mode === 'join') {
       if (!existing) return res.status(404).json({ error: `Channel "${roomName}" does not exist. Tap Create first.` });
-      const requiredPin = channelPins.get(key);
+      const requiredPin = pinFor(key);
       if (requiredPin !== undefined && requiredPin !== pin) {
         return res.status(403).json({ error: `PIN required or incorrect for channel "${canonicalName}".` });
       }
@@ -369,14 +416,18 @@ app.post('/token', async (req, res) => {
       if (existing.permanent) {
         await roomService.createRoom({ name: canonicalName, emptyTimeout: 300 }).catch(() => {});
       }
+      touchRooms([key]);
     }
 
     if (mode === 'create') {
       const exists = `Channel "${canonicalName}" already exists. Use Join instead.`;
       if (existing) return res.status(409).json({ error: exists });
       // ':' and line breaks are the separators of channels.txt, '#' marks a comment.
-      if (roomName.length > 40 || /^#|[:\x00-\x1f\x7f]/.test(roomName)) {
+      if (roomName.length > 40 || /^#| \/ |[:\x00-\x1f\x7f]/.test(roomName)) {
         return res.status(400).json({ error: 'Invalid channel name' });
+      }
+      if (clashesOnMesh(roomName, takenNames())) {
+        return res.status(409).json({ error: 'That name is too similar to an existing channel. Choose another.' });
       }
       if (pin.length > 16 || /[:\x00-\x1f\x7f]/.test(pin)) return res.status(400).json({ error: 'Invalid PIN' });
       let refusal = '';
@@ -406,7 +457,7 @@ app.post('/token', async (req, res) => {
     const identity = participantId(user.username, sessionDevices.get(bearer(String(req.headers.authorization ?? ''))));
     const at = new AccessToken(API_KEY, API_SECRET, { identity, name: user.username, ...(isFree ? { ttl: '2m' } : {}) });
     at.addGrant({ roomJoin: true, room: canonicalName, canPublish: true, canSubscribe: true });
-    return res.json({ token: await at.toJwt(), hasPin: channelPins.has(key) });
+    return res.json({ token: await at.toJwt(), hasPin: Boolean(pinFor(key)) });
   } catch (err) {
     return res.status(500).json({ error: (err as Error).message });
   }
@@ -429,9 +480,9 @@ app.post('/proxy-token', async (req, res) => {
 
   try {
     await syncRoomsFromLiveKit();
-    const existing = roomCache.get(key);
+    const existing = findRoom(key);
     if (!existing) return res.status(404).json({ error: `Channel "${roomName}" does not exist.` });
-    const requiredPin = channelPins.get(key);
+    const requiredPin = pinFor(key);
     if (requiredPin !== undefined && requiredPin !== pin) {
       return res.status(403).json({ error: `PIN required or incorrect for channel "${existing.name}".` });
     }
@@ -485,12 +536,18 @@ app.get('/rooms', async (req, res) => {
   } catch (err) {
     console.error('Failed to read revocations.json:', err);
   }
+  // Unlisted channels are named only to the people inside them.
+  const tree = treeRooms();
+  const self = user?.username.toLowerCase();
+  const visible = Array.from(roomCache.entries()).filter(([key, room]) =>
+    tree.get(key)?.server.visibility !== 'unlisted' || room.participants.some((p) => p.toLowerCase() === self));
   res.json({
     revocations,
+    ...(user?.tier === 'pro' ? { servers: browseView(activeCount), emptyRetentionHours: emptyRetentionHours() } : {}),
     ...(user ? { tier: user.tier, wanRemainingSec: wanRemaining(user) } : {}),
     ...(lease ? { lease } : {}),
     ...(kicked ? { loggedOut: 'device_limit' } : {}),
-    rooms: Array.from(roomCache.values()).map(({ name, numParticipants, participants, freeParticipants, hasPin, permanent }) => ({
+    rooms: visible.map(([, { name, numParticipants, participants, freeParticipants, hasPin, permanent }]) => ({
       name,
       numParticipants,
       participants,
@@ -500,6 +557,35 @@ app.get('/rooms', async (req, res) => {
     })),
   });
 });
+
+/** The server tree is a T2 PRO / T3 LIFETIME feature. */
+function treeRoute(handle: (req: express.Request, user: UserRecord) => VoiceServer) {
+  return async (req: express.Request, res: express.Response) => {
+    const user = getAuthenticatedUser(String(req.headers.authorization ?? ''));
+    if (!user) return res.status(401).json({ error: 'Session expired' });
+    if (user.tier !== 'pro') return res.status(403).json({ error: 'The server browser needs ProxChat Pro.' });
+    try {
+      await syncRoomsFromLiveKit();
+      const server = handle(req, user);
+      return res.json({ server: publicView(server, server.subChannels, activeCount) });
+    } catch (err) {
+      if (err instanceof TreeError) return res.status(err.status).json({ error: err.message });
+      console.error('Server tree request failed:', err);
+      return res.status(500).json({ error: 'Server error. Try again.' });
+    }
+  };
+}
+
+app.get('/servers/lookup', treeRoute((req) => {
+  const found = lookupServer(String(req.query.q ?? ''));
+  if (!found) throw new TreeError(404, 'No server of exactly that name');
+  return found;
+}));
+
+app.post('/servers', treeRoute((req, user) => createServer(req.body ?? {}, user.username, takenNames())));
+
+app.post('/servers/:serverId/subchannels', treeRoute((req, user) =>
+  addSubChannel(String(req.params.serverId), req.body?.name, String(req.body?.pin ?? '').trim(), user.username, takenNames())));
 
 try {
   updateChannels(() => {}); // writes Alpha and Bravo if they are missing
@@ -516,6 +602,8 @@ registerAdminRoutes(app, {
   roomService,
   activeSessions,
   channelPins,
+  activeCount,
+  takenNames,
   getRoomsSnapshot: async () => {
     await syncRoomsFromLiveKit();
     return Array.from(roomCache.values());

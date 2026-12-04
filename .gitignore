@@ -11,6 +11,8 @@ admin.key
 vouchers.json
 payments.json
 revocations.json
+servers.json
+server-config.json
 
 # Shipped prebuilt so auto-deploy delivers it
 !ProxNodeServerManager.exe

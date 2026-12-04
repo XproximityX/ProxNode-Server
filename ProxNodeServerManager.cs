@@ -20,7 +20,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("ProxNode Server Manager")]
 [assembly: AssemblyProduct("ProxNode")]
-[assembly: AssemblyVersion("2.1.0.0")]
+[assembly: AssemblyVersion("2.2.0.0")]
 
 namespace ProxNodeServerManager
 {
@@ -386,7 +386,11 @@ namespace ProxNodeServerManager
         Label auditCount;
         string auditError = "";
         DataGridView gridUsers, gridVouchers, gridRevoked, gridRooms, gridAudit;
-        NumericUpDown numCodes;
+        NumericUpDown numCodes, numRetention;
+        Button btnSaveRetention;
+        bool retentionEdited, showingRetention;
+        // Lower-case room name -> /admin path that deletes that server or sub-channel.
+        readonly Dictionary<string, string> treeDeletes = new Dictionary<string, string>();
         FlowLayoutPanel localControls;
         RichTextBox logs;
         CheckBox chkVerbose;
@@ -880,20 +884,79 @@ namespace ProxNodeServerManager
                 new string[] { Str(r, "accountId"), Str(r, "accountId"), Str(r, "accountHash"), Date(Num(r, "revokedAt")),
                     "Reset Confirmed (" + Num(r, "confirmed") + "/" + Num(r, "total") + " devices)", "Remove from List" }).ToList());
 
-            List<string[]> rooms = Records(state, "rooms").Select(r =>
-            {
-                object list;
-                string people = r.TryGetValue("participants", out list) && list is ArrayList
-                    ? string.Join(", ", ((ArrayList)list).Cast<object>().Select(o => Convert.ToString(o)).ToArray())
-                    : "";
-                return new string[] { Str(r, "name"), Str(r, "name"), Flag(r, "permanent") ? "Permanent" : "Temporary",
-                    Flag(r, "hasPin") ? "PIN" : "Open", Str(r, "numParticipants"), people };
-            }).ToList();
+            ShowRetention(state);
+            int servers;
+            List<string[]> rooms = RoomRows(state, out servers);
             Fill(gridRooms, rooms);
 
-            lblRooms.Text = rooms.Count + " channels  |  " + Num(state, "activeSessions") + " sessions  |  uptime " +
+            lblRooms.Text = servers + " servers  |  " + rooms.Count + " channels  |  " + Num(state, "activeSessions") + " sessions  |  uptime " +
                 Num(state, "uptimeSeconds") / 60 + "m  |  updated " + DateTime.Now.ToString("HH:mm:ss");
             UpdateActions();
+        }
+
+        void ShowRetention(Dictionary<string, object> state)
+        {
+            // A refresh never overwrites a value that is being edited. Older servers do not send one.
+            long hours = Num(state, "emptyRetentionHours");
+            if (retentionEdited || hours < numRetention.Minimum || hours > numRetention.Maximum) return;
+            showingRetention = true;
+            numRetention.Value = hours;
+            showingRetention = false;
+        }
+
+        static string People(Dictionary<string, object> room)
+        {
+            object list;
+            return room != null && room.TryGetValue("participants", out list) && list is ArrayList
+                ? string.Join(", ", ((ArrayList)list).Cast<object>().Select(o => Convert.ToString(o)).ToArray())
+                : "";
+        }
+
+        static string Duration(long ms)
+        {
+            long minutes = (ms + 59999) / 60000;
+            return minutes / 60 + "h " + minutes % 60 + "m";
+        }
+
+        static string PruneText(Dictionary<string, object> sub)
+        {
+            if (Flag(sub, "permanent")) return "Never";
+            if (Num(sub, "activeCount") > 0) return "In use";
+            long hides = Num(sub, "hidesInMs");
+            return hides > 0 ? "Hides in " + Duration(hides) : "Hidden, erased in " + Duration(Num(sub, "erasedInMs"));
+        }
+
+        /// <summary>One row per channel of the server tree, then any live room outside it.</summary>
+        List<string[]> RoomRows(Dictionary<string, object> state, out int servers)
+        {
+            Dictionary<string, Dictionary<string, object>> live = new Dictionary<string, Dictionary<string, object>>(StringComparer.OrdinalIgnoreCase);
+            foreach (Dictionary<string, object> r in Records(state, "rooms")) live[Str(r, "name")] = r;
+            List<string[]> rows = new List<string[]>();
+            HashSet<string> shown = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            treeDeletes.Clear();
+            List<Dictionary<string, object>> tree = Records(state, "servers");
+            servers = tree.Count;
+            foreach (Dictionary<string, object> s in tree.OrderBy(s => Str(s, "category")))
+            {
+                string pin = Str(s, "pin");
+                foreach (Dictionary<string, object> sub in Records(s, "subChannels"))
+                {
+                    string room = Str(sub, "roomKey");
+                    bool main = Str(sub, "name") == "Main";
+                    Dictionary<string, object> r;
+                    live.TryGetValue(room, out r);
+                    shown.Add(room);
+                    treeDeletes[room.ToLowerInvariant()] = "/admin/api/servers/" + Esc(Str(s, "id")) +
+                        (main ? "" : "/subchannels/" + Esc(Str(sub, "id")));
+                    rows.Add(new string[] { room, main ? Str(s, "name") : "      \u2514 " + Str(sub, "name"),
+                        Str(s, "category"), Str(s, "visibility") == "unlisted" ? "Unlisted" : "Public",
+                        pin.Length > 0 ? pin : "Open", Str(sub, "activeCount"), PruneText(sub), People(r) });
+                }
+            }
+            foreach (Dictionary<string, object> r in live.Values.Where(r => !shown.Contains(Str(r, "name"))))
+                rows.Add(new string[] { Str(r, "name"), Str(r, "name"), "-", Flag(r, "permanent") ? "Permanent" : "Temporary",
+                    Flag(r, "hasPin") ? "PIN" : "Open", Str(r, "numParticipants"), "-", People(r) });
+            return rows;
         }
 
         void ShowUsers()
@@ -950,6 +1013,8 @@ namespace ProxNodeServerManager
             userCount.Text = "";
             lblRooms.Text = "";
             txtCodes.Text = "";
+            treeDeletes.Clear();
+            retentionEdited = false;
             SelectUser(null);
         }
 
@@ -1016,7 +1081,7 @@ namespace ProxNodeServerManager
             btnQuota.Enabled = any;
             btnDevices.Enabled = account;
             btnDelete.Enabled = any;
-            btnSaveUser.Enabled = btnGenerate.Enabled = btnSaveChannel.Enabled = ready;
+            btnSaveUser.Enabled = btnGenerate.Enabled = btnSaveChannel.Enabled = btnSaveRetention.Enabled = ready;
             string channel = txtChan.Text.Trim();
             btnCloseRoom.Enabled = ready && channel.Length > 0;
             btnDeleteChannel.Enabled = ready && channel.Length > 0 && !Regex.IsMatch(channel, "^(alpha|bravo)$", RegexOptions.IgnoreCase);
@@ -1103,8 +1168,19 @@ namespace ProxNodeServerManager
         void DeleteChannel()
         {
             string name = txtChan.Text.Trim();
-            if (!ConfirmOnServer("Delete channel '" + name + "'?")) return;
-            Edit("DELETE", "/admin/api/channels/" + Esc(name), null, "Delete channel " + name, null);
+            string path;
+            if (!treeDeletes.TryGetValue(name.ToLowerInvariant(), out path)) path = "/admin/api/channels/" + Esc(name);
+            bool wholeServer = path.StartsWith("/admin/api/servers/") && !path.Contains("/subchannels/");
+            if (!ConfirmOnServer("Delete '" + name + "'" + (wholeServer ? " and all its sub-channels?" : "?"))) return;
+            Edit("DELETE", path, null, "Delete " + name, null);
+        }
+
+        void SaveRetention()
+        {
+            Dictionary<string, object> body = new Dictionary<string, object>();
+            body["emptyRetentionHours"] = (int)numRetention.Value;
+            Edit("POST", "/admin/api/config", body, "Set empty channel retention to " + numRetention.Value + " h",
+                delegate { retentionEdited = false; });
         }
 
         void CloseRoom()
@@ -1487,11 +1563,23 @@ namespace ProxNodeServerManager
 
         Control ChannelsTab()
         {
-            gridRooms = MakeGrid("Channel:110", "Type:80", "PIN:50", "Users:50", "Connected Participants:220");
+            gridRooms = MakeGrid("Server / Sub-Channel:130", "Category:95", "Visibility:65", "PIN:45", "Users:40", "Prunes In:110", "Connected Participants:150");
+            numRetention = new NumericUpDown();
+            numRetention.Minimum = 1;
+            numRetention.Maximum = 720;
+            numRetention.Value = 24;
+            numRetention.Width = 70;
+            numRetention.BackColor = Theme.Window;
+            numRetention.ForeColor = Theme.Text;
+            numRetention.BorderStyle = BorderStyle.FixedSingle;
+            numRetention.Margin = new Padding(0, 5, 8, 8);
+            numRetention.ValueChanged += delegate { if (!showingRetention) retentionEdited = true; };
+            numRetention.KeyDown += delegate { retentionEdited = true; };
+            btnSaveRetention = Theme.Button("Save", Theme.Blue, SaveRetention);
             txtChan = Theme.TextBox(180);
             txtPin = Theme.TextBox(110);
             btnSaveChannel = Theme.Button("Add / Update", Theme.Green, SaveChannel);
-            btnDeleteChannel = Theme.Button("Remove Channel", Theme.Red, DeleteChannel);
+            btnDeleteChannel = Theme.Button("Delete Server / Sub", Theme.Red, DeleteChannel);
             btnCloseRoom = Theme.Button("Reset Room", Theme.Amber, CloseRoom);
             lblRooms = Theme.Label("", Theme.Muted);
             txtChan.TextChanged += delegate { UpdateActions(); };
@@ -1505,7 +1593,7 @@ namespace ProxNodeServerManager
             Panel rooms = Theme.Card(gridRooms,
                 Theme.Row(Theme.Label("Channel", Theme.Muted), txtChan, Theme.Label("PIN (blank = open)", Theme.Muted), txtPin,
                     btnSaveChannel, btnDeleteChannel, btnCloseRoom),
-                Theme.Row(lblRooms));
+                Theme.Row(Theme.Label("Empty Channel Retention (Hours)", Theme.Muted), numRetention, btnSaveRetention, lblRooms));
 
             lblService1 = Theme.Label("", Theme.Muted);
             lblService2 = Theme.Label("", Theme.Muted);
@@ -1563,8 +1651,8 @@ namespace ProxNodeServerManager
             t.ColumnCount = 1;
             t.RowCount = 2;
             t.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            t.RowStyles.Add(new RowStyle(SizeType.Percent, 39));
-            t.RowStyles.Add(new RowStyle(SizeType.Percent, 61));
+            t.RowStyles.Add(new RowStyle(SizeType.Percent, 55));
+            t.RowStyles.Add(new RowStyle(SizeType.Percent, 45));
             t.Controls.Add(rooms, 0, 0);
             t.Controls.Add(local, 0, 1);
             return t;
