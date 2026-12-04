@@ -27,6 +27,7 @@ import {
   browseView,
   createServer,
   emptyRetentionHours,
+  listServers,
   lookupServer,
   ownedServerNames,
   ownedView,
@@ -53,6 +54,9 @@ const PROXY_PREFIX = 'proxy-';
 const SEAT_HOLD_MS = 15000;
 const REGISTER_LIMIT = 5;
 const REGISTER_WINDOW_MS = 60 * 60 * 1000;
+const PIN_LIMIT = 5;
+const PIN_WINDOW_MS = 5 * 60 * 1000;
+const PIN_LOCKED = 'Too many wrong PIN attempts. Try again in 5 minutes.';
 
 interface CachedRoom {
   name: string;
@@ -74,6 +78,8 @@ const wanLive = new Map<string, { last: number; pending: number }>();
 /** Free seats promised by /token whose holder has not shown up in LiveKit yet: user -> seat. */
 const heldSeats = new Map<string, { channel: string; at: number }>();
 const registrations = new Map<string, number[]>();
+/** Wrong PINs of the last 5 minutes, per address and per account. */
+const pinFailures = new Map<string, { at: number; target: string }[]>();
 
 const activeCount = (key: string) => roomCache.get(key)?.numParticipants ?? 0;
 
@@ -288,6 +294,32 @@ function registrationSlot(ip: string): (() => void) | null {
   return () => { registrations.set(ip, [...(registrations.get(ip) ?? []), now]); };
 }
 
+/**
+ * Counts PIN guesses against both the address and the account. A valid PIN clears only the failures of its own
+ * server: otherwise joining a server of one's own would reset the count between guesses at another.
+ * A missing PIN is no guess and is not counted.
+ */
+function checkPin(req: express.Request, user: string, target: string, required: string, pin: string): 'ok' | 'wrong' | 'locked' {
+  const now = Date.now();
+  for (const [who, list] of pinFailures) {
+    const fresh = list.filter((f) => now - f.at < PIN_WINDOW_MS);
+    if (fresh.length > 0) pinFailures.set(who, fresh);
+    else pinFailures.delete(who);
+  }
+  const keys = [`ip:${req.ip ?? 'unknown'}`, `user:${user.toLowerCase()}`];
+  if (!pin) return 'wrong';
+  if (keys.some((k) => (pinFailures.get(k)?.length ?? 0) >= PIN_LIMIT)) return 'locked';
+  const ok = pin === required;
+  for (const k of keys) {
+    const list = pinFailures.get(k) ?? [];
+    pinFailures.set(k, ok ? list.filter((f) => f.target !== target) : [...list, { at: now, target }]);
+  }
+  return ok ? 'ok' : 'wrong';
+}
+
+/** The server a room's PIN belongs to, so that all its sub-channels count as one. */
+const pinTarget = (key: string) => treeRooms().get(key)?.server.id ?? key;
+
 /** True if `username` got (or already has) one of the free seats in `key`. */
 function takeFreeSeat(username: string, key: string): boolean {
   const self = username.toLowerCase();
@@ -402,8 +434,10 @@ app.post('/token', async (req, res) => {
 
     if (!existing) return res.status(404).json({ error: `Channel "${roomName}" does not exist.` });
     const requiredPin = pinFor(key);
-    if (requiredPin !== undefined && requiredPin !== pin) {
-      return res.status(403).json({ error: `PIN required or incorrect for channel "${canonicalName}".` });
+    if (requiredPin !== undefined) {
+      const verdict = checkPin(req, user.username, pinTarget(key), requiredPin, pin);
+      if (verdict === 'locked') return res.status(429).json({ error: PIN_LOCKED });
+      if (verdict === 'wrong') return res.status(403).json({ error: `PIN required or incorrect for channel "${canonicalName}".` });
     }
     if (isFree) {
       const current = loadUsers().get(user.username.toLowerCase()) ?? user;
@@ -449,8 +483,10 @@ app.post('/proxy-token', async (req, res) => {
     const existing = findRoom(key);
     if (!existing) return res.status(404).json({ error: `Channel "${roomName}" does not exist.` });
     const requiredPin = pinFor(key);
-    if (requiredPin !== undefined && requiredPin !== pin) {
-      return res.status(403).json({ error: `PIN required or incorrect for channel "${existing.name}".` });
+    if (requiredPin !== undefined) {
+      const verdict = checkPin(req, t2.username, pinTarget(key), requiredPin, pin);
+      if (verdict === 'locked') return res.status(429).json({ error: PIN_LOCKED });
+      if (verdict === 'wrong') return res.status(403).json({ error: `PIN required or incorrect for channel "${existing.name}".` });
     }
     if (existing.permanent) {
       await roomService.createRoom({ name: existing.name, emptyTimeout: 300 }).catch(() => {});
@@ -559,8 +595,14 @@ app.get('/servers/lookup', treeRoute((req) => {
 
 app.post('/servers', treeRoute((req, user) => createServer(req.body ?? {}, user.username, takenNames())));
 
-app.post('/servers/:serverId/subchannels', treeRoute((req, user) =>
-  addSubChannel(String(req.params.serverId), req.body?.name, String(req.body?.pin ?? '').trim(), user.username, takenNames())));
+app.post('/servers/:serverId/subchannels', treeRoute((req, user) => {
+  const serverId = String(req.params.serverId);
+  const pin = String(req.body?.pin ?? '').trim();
+  const required = listServers().find((s) => s.id === serverId)?.pin;
+  // addSubChannel refuses a wrong PIN itself; here it is only counted and locked out.
+  if (required && checkPin(req, user.username, serverId, required, pin) === 'locked') throw new TreeError(429, PIN_LOCKED);
+  return addSubChannel(serverId, req.body?.name, pin, user.username, takenNames());
+}));
 
 try {
   updateChannels(() => {}); // writes Alpha and Bravo if they are missing

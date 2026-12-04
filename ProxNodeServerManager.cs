@@ -404,8 +404,9 @@ namespace ProxNodeServerManager
 
         static string ResolveServerDir()
         {
-            string here = AppDomain.CurrentDomain.BaseDirectory;
-            return File.Exists(Path.Combine(here, "package.json")) ? here.TrimEnd('\\') : FallbackDir;
+            string[] candidates = { AppDomain.CurrentDomain.BaseDirectory, Directory.GetCurrentDirectory(), FallbackDir };
+            string found = candidates.FirstOrDefault(d => File.Exists(Path.Combine(d, "package.json")));
+            return found == null ? FallbackDir : found.TrimEnd('\\');
         }
 
         bool HasServerFolder { get { return File.Exists(Path.Combine(serverDir, "package.json")); } }
@@ -422,6 +423,9 @@ namespace ProxNodeServerManager
             string saved = config.Url ?? "";
             if (saved.Length == 0) saved = serverDir == FallbackDir && HasServerFolder ? "http://127.0.0.1:3001" : "https://proxnode.co.nz";
             cmbTarget.Text = saved == "https://proxnode.co.nz" ? RemotePreset : saved == "http://127.0.0.1:3001" ? LocalPreset : saved;
+            // auto-deploy.ps1 passes --autostart; the saved target is left as it is.
+            bool autostart = Environment.GetCommandLineArgs().Skip(1).Contains("--autostart", StringComparer.OrdinalIgnoreCase);
+            if (autostart) cmbTarget.Text = LocalPreset;
             TargetChanged();
 
             poll.Interval = 4000;
@@ -430,12 +434,18 @@ namespace ProxNodeServerManager
             Shown += delegate
             {
                 AppendLog("SYSTEM", HasServerFolder ? "Server folder: " + serverDir : "No server folder on this PC: remote management only.");
+                if (autostart) StartServer();
                 if (txtKey.Text.Length > 0) Connect(false);
             };
             FormClosing += OnClosingForm;
         }
 
         // ---------- Local processes ----------
+
+        void StartServer()
+        {
+            server.Start();
+        }
 
         Service NewService(string name, int port, Func<ProcessStartInfo> describe)
         {

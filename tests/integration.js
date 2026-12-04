@@ -223,6 +223,25 @@ async function run() {
   await expect(400, 'DELETE', `/admin/api/servers/${alpha.id}`, { admin: true });
   ok('admin creates and deletes servers and sub-channels');
 
+  const guess = (pin) => ({ token: bob, body: { roomName: 'Dig Crew', pin } });
+  const join = (status, pin) => expect(status, 'POST', '/token', guess(pin));
+  await join(200, '1234'); // forgets the wrong PINs above
+  for (let i = 0; i < 4; i++) await join(403, '0000');
+  await join(200, '1234');
+  for (let i = 0; i < 3; i++) await join(403, '0000');
+  for (let i = 0; i < 6; i++) await join(403, '');
+  await expect(403, 'POST', subs, { token: bob, body: { name: 'Pit', pin: '0000' } });
+  // A valid PIN of another server must not reset the count.
+  await expect(200, 'POST', '/admin/api/servers', { admin: true, body: { name: 'Decoy', category: 'General', visibility: 'public', pin: '5555' } });
+  await until('decoy', async () => (await api('POST', '/token', { token: bob, body: { roomName: 'Decoy', pin: '5555' } })).status === 200);
+  await expect(403, 'POST', '/proxy-token', { body: { t2AuthToken: bob, roomName: 'Dig Crew', pin: '0000' } });
+  const locked = await join(429, '1234');
+  assert.equal(locked.error, 'Too many wrong PIN attempts. Try again in 5 minutes.');
+  await expect(429, 'POST', subs, { token: bob, body: { name: 'Pit', pin: '1234' } });
+  await expect(429, 'POST', '/proxy-token', { body: { t2AuthToken: bob, roomName: 'Dig Crew', pin: '1234' } });
+  await expect(429, 'POST', '/token', { token: dave, body: { roomName: 'Dig Crew', pin: '1234' } }); // same address
+  ok('5 wrong PINs lock the account and address with 429');
+
   await Promise.all(rooms.splice(0).map((r) => r.disconnect()));
   await sleep(1000);
   await stopServer();
