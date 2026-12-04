@@ -1,7 +1,8 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { MONTHLY_MS } from './accounts';
+import { MONTHLY_MS, clampSeats } from './accounts';
+import { ESCROW_HOLD_MS, unrevokeAccount } from './escrow';
 import { UserRecord, atomicWrite, loadUsers, planOf, updateUsers } from './store';
 
 export type PaidPlan = 'MONTHLY' | 'LIFETIME';
@@ -23,12 +24,20 @@ export function findUser(users: Map<string, UserRecord>, id: string): UserRecord
 export function upgradable(id: string, users = loadUsers()): UserRecord {
   const user = findUser(users, id);
   if (!user?.account) throw new BillingError(404, 'No account with that ID');
-  if (planOf(user) === 'LIFETIME') throw new BillingError(409, 'This account already has Pro Lifetime');
+  if (planOf(user) === 'LIFETIME') throw new BillingError(409, 'This account already has T3 LIFETIME');
   return user;
 }
 
+interface PlanOptions {
+  monthlyMs?: number;
+  /** Absent = keep the account's seats. */
+  seats?: number;
+  /** Card payment: hold the Perpetual Escrow Key against a chargeback. */
+  escrowHeld?: boolean;
+}
+
 /** MONTHLY adds `monthlyMs` to whatever time is left; LIFETIME replaces it. */
-export function applyPlan(id: string, plan: PaidPlan, monthlyMs = MONTHLY_MS): UserRecord {
+export function applyPlan(id: string, plan: PaidPlan, { monthlyMs = MONTHLY_MS, seats, escrowHeld }: PlanOptions = {}): UserRecord {
   let updated: UserRecord | undefined;
   updateUsers((users) => {
     const user = upgradable(id, users);
@@ -37,8 +46,13 @@ export function applyPlan(id: string, plan: PaidPlan, monthlyMs = MONTHLY_MS): U
     user.tier = 'pro';
     account.planType = plan;
     account.tierExpiresAt = plan === 'MONTHLY' ? Math.max(Date.now(), left) + monthlyMs : 0;
+    if (seats !== undefined) account.seats = clampSeats(seats);
+    account.escrowReleased = plan === 'LIFETIME' && !escrowHeld;
+    account.escrowHoldUntil = plan === 'LIFETIME' && escrowHeld ? Date.now() + ESCROW_HOLD_MS : 0;
     updated = user;
   });
+  // A restored T3 must not stay on the revocation list.
+  if (plan === 'LIFETIME') unrevokeAccount(updated!.account!.accountId);
   return updated!;
 }
 
@@ -100,7 +114,8 @@ export function redeemVoucher(id: string, rawCode: string): UserRecord {
   voucher.usedBy = accountId;
   writeJson(VOUCHERS_PATH, all);
   try {
-    return applyPlan(accountId, voucher.plan);
+    // A T3 code is worth one seat; it must not carry over seats paid for by the month.
+    return applyPlan(accountId, voucher.plan, voucher.plan === 'LIFETIME' ? { seats: 1 } : {});
   } catch (err) {
     delete voucher.usedAt;
     delete voucher.usedBy;
@@ -114,24 +129,25 @@ export function redeemVoucher(id: string, rawCode: string): UserRecord {
 interface Payment {
   accountId: string;
   plan: PaidPlan;
+  seats?: number;
   at: number;
   /** False: money arrived but the plan could not be applied. Refund or fix by hand. */
   applied: boolean;
 }
 
 /** Applies a verified payment once, however often the provider reports it. */
-export function applyPayment(paymentId: string, accountId: string, plan: PaidPlan): boolean {
+export function applyPayment(paymentId: string, accountId: string, plan: PaidPlan, seats: number, escrowHeld: boolean): boolean {
   const all = readJson<Payment>(PAYMENTS_PATH);
   if (all[paymentId]) return all[paymentId].applied;
   let applied = true;
   try {
-    applyPlan(accountId, plan);
+    applyPlan(accountId, plan, { seats, escrowHeld });
   } catch (err) {
     if (!(err instanceof BillingError)) throw err; // transient: let the provider retry
     applied = false;
     console.error(`Payment ${paymentId} for ${accountId} (${plan}) not applied: ${err.message}`);
   }
-  all[paymentId] = { accountId, plan, at: Date.now(), applied };
+  all[paymentId] = { accountId, plan, seats, at: Date.now(), applied };
   writeJson(PAYMENTS_PATH, all);
   return applied;
 }

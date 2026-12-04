@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import express, { Request, Response } from 'express';
-import { MAX_DEVICES, safeEqual } from './accounts';
+import { MAX_SEATS, clampSeats, safeEqual } from './accounts';
 import { BillingError, PaidPlan, applyPayment, isPaidPlan, upgradable } from './billing';
 
 /**
@@ -20,9 +20,15 @@ const paypalReady = () => pricesSet() && Boolean(env('PAYPAL_CLIENT_ID') && env(
 const btcpayReady = () =>
   pricesSet() && Boolean(env('BTCPAY_URL') && env('BTCPAY_STORE_ID') && env('BTCPAY_API_KEY') && env('BTCPAY_WEBHOOK_SECRET'));
 
-/** The amount a provider reports must cover the plan, in our currency. */
-const paidEnough = (plan: PaidPlan, value: unknown, code: unknown) =>
-  pricesSet() && String(code).toUpperCase() === currency() && Number(value) >= Number(price(plan));
+/** Prices are per seat. Whole cents, so that 3 x 4.99 is not a hair above 14.97. */
+const totalCents = (plan: PaidPlan, seats: number) => Math.round(Number(price(plan)) * 100) * seats;
+const total = (plan: PaidPlan, seats: number) => (totalCents(plan, seats) / 100).toFixed(2);
+
+/** The amount a provider reports must cover every seat, in our currency. */
+const paidEnough = (plan: PaidPlan, seats: number, value: unknown, code: unknown) =>
+  pricesSet() && String(code).toUpperCase() === currency() && Math.round(Number(value) * 100) >= totalCents(plan, seats);
+
+const planName = (plan: PaidPlan) => (plan === 'MONTHLY' ? 'T2 PRO' : 'T3 LIFETIME');
 
 async function call(url: string, init: RequestInit): Promise<any> {
   const res = await fetch(url, { ...init, signal: AbortSignal.timeout(15000) });
@@ -61,25 +67,28 @@ const page = (body: string) => `<!doctype html><html><head><meta charset="utf-8"
 *{box-sizing:border-box;font-family:system-ui,sans-serif}
 body{background:#000;color:#fff;max-width:440px;margin:auto;padding:20px}
 .card{background:#111;border:1px solid #27272a;border-radius:12px;padding:16px;margin-bottom:16px}
-input[type=text]{background:#18181b;border:1px solid #3f3f46;color:#fff;padding:12px;border-radius:8px;width:100%;margin-bottom:10px;font-size:16px}
+select,input[type=text]{background:#18181b;border:1px solid #3f3f46;color:#fff;padding:12px;border-radius:8px;width:100%;margin-bottom:10px;font-size:16px}
 label{display:block;border:1px solid #3f3f46;border-radius:8px;padding:12px;margin-bottom:10px}
 button{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:13px;font-weight:600;width:100%;margin-bottom:8px;font-size:15px}
 button:disabled{background:#374151;color:#9ca3af}
 .meta{color:#a1a1aa;font-size:13px}
 #msg{min-height:18px;color:#fcd34d;font-size:14px}
 a{color:#60a5fa}
-</style></head><body><h2>ProxChat Pro</h2>${body}</body></html>`;
+</style></head><body><h2>ProxChat Upgrade</h2>${body}</body></html>`;
 
 function portal() {
   const label = (plan: PaidPlan) => (pricesSet() ? `${esc(currency())} ${esc(price(plan))}` : 'price not set');
   const option = (plan: PaidPlan, title: string, note: string) =>
     `<label><input type="radio" name="plan" value="${plan}"${plan === 'MONTHLY' ? ' checked' : ''}/>
-    <b>${title}</b> (${MAX_DEVICES[plan]} Devices)<div class="meta">${label(plan)} · ${note}</div></label>`;
+    <b>${title}</b><div class="meta">${label(plan)} per device · ${note}</div></label>`;
+  const seatOptions = Array.from({ length: MAX_SEATS }, (_, i) => `<option value="${i + 1}">${i + 1}</option>`).join('');
   return page(`
 <div class="card"><form method="post" action="/upgrade/checkout">
   <input type="text" name="accountId" placeholder="Account ID (PX-XXXXXX)" required autocapitalize="characters"/>
-  ${option('MONTHLY', 'Pro Monthly', 'one payment for 35 days, no automatic renewal')}
-  ${option('LIFETIME', 'Pro Lifetime Off-Grid Pack', 'one payment')}
+  ${option('MONTHLY', 'T2 PRO', 'one payment for 35 days, no automatic renewal')}
+  ${option('LIFETIME', 'T3 LIFETIME', 'one payment')}
+  <label>Concurrent Devices (1–8) <select name="seats" id="seats">${seatOptions}</select>
+  <div class="meta" id="total"></div></label>
   <button name="provider" value="paypal"${paypalReady() ? '' : ' disabled'}>Pay with PayPal</button>
   <button name="provider" value="btcpay"${btcpayReady() ? '' : ' disabled'}>Pay with Bitcoin / Lightning</button>
   <div class="meta">PayPal: ${paypalReady() ? (env('PAYPAL_ENV') === 'live' ? 'ready' : 'TEST MODE (sandbox)') : 'not configured yet'}
@@ -91,6 +100,16 @@ function portal() {
   <button>Redeem</button><div id="msg"></div>
 </form></div>
 <script>
+var cents = ${JSON.stringify(pricesSet() ? { MONTHLY: totalCents('MONTHLY', 1), LIFETIME: totalCents('LIFETIME', 1) } : null)};
+var currency = '${currency().replace(/[^A-Z]/g, '')}';
+function showTotal() {
+  if (!cents) return;
+  var plan = document.querySelector('input[name=plan]:checked').value;
+  var seats = Number(document.getElementById('seats').value);
+  document.getElementById('total').textContent = 'Total: ' + currency + ' ' + (cents[plan] * seats / 100).toFixed(2);
+}
+document.getElementById('seats').form.addEventListener('change', showTotal);
+showTotal();
 document.getElementById('vf').addEventListener('submit', function (e) {
   e.preventDefault();
   var msg = document.getElementById('msg');
@@ -100,7 +119,7 @@ document.getElementById('vf').addEventListener('submit', function (e) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ accountId: document.getElementById('va').value, code: document.getElementById('vc').value })
   }).then(function (r) { return r.json(); }).then(function (d) {
-    msg.textContent = d.ok ? d.accountId + ' is now Pro ' + d.planType + '. Open the app while online.' : d.error;
+    msg.textContent = d.ok ? d.accountId + ' is now ' + (d.planType === 'MONTHLY' ? 'T2 PRO' : 'T3 LIFETIME') + '. Open the app while online.' : d.error;
   }).catch(function () { msg.textContent = 'Could not reach the server'; });
 });
 </script>`);
@@ -123,12 +142,13 @@ export function registerUpgradeRoutes(app: express.Express) {
       const plan = req.body?.plan;
       const provider = String(req.body?.provider ?? '');
       if (!isPaidPlan(plan)) throw new BillingError(400, 'Choose a plan');
+      const seats = clampSeats(req.body?.seats);
       const { accountId } = upgradable(String(req.body?.accountId ?? '')).account!;
-      const description = `ProxChat Pro ${plan === 'MONTHLY' ? 'Monthly' : 'Lifetime'} for ${accountId}`;
+      const description = `ProxChat ${planName(plan)} x${seats} for ${accountId}`;
       if (provider === 'paypal' && paypalReady()) {
         const order = await paypal('/v2/checkout/orders', {
           intent: 'CAPTURE',
-          purchase_units: [{ custom_id: `${accountId}|${plan}`, description, amount: { currency_code: currency(), value: price(plan) } }],
+          purchase_units: [{ custom_id: `${accountId}|${plan}|${seats}`, description, amount: { currency_code: currency(), value: total(plan, seats) } }],
           application_context: {
             user_action: 'PAY_NOW',
             shipping_preference: 'NO_SHIPPING',
@@ -142,9 +162,9 @@ export function registerUpgradeRoutes(app: express.Express) {
       }
       if (provider === 'btcpay' && btcpayReady()) {
         const invoice = await btcpay('/invoices', {
-          amount: price(plan),
+          amount: total(plan, seats),
           currency: currency(),
-          metadata: { accountId, plan, itemDesc: description },
+          metadata: { accountId, plan, seats, itemDesc: description },
           checkout: { redirectURL: `${publicUrl()}/upgrade` },
         });
         return res.redirect(303, invoice.checkoutLink);
@@ -166,12 +186,15 @@ export function registerUpgradeRoutes(app: express.Express) {
       if (capture?.status !== 'COMPLETED') {
         return message(res, 202, `PayPal has not completed this payment yet. Keep order ${orderId} and contact support.`);
       }
-      const [accountId, plan] = String(capture.custom_id ?? unit.custom_id ?? '').split('|');
-      if (!isPaidPlan(plan) || !paidEnough(plan, capture.amount?.value, capture.amount?.currency_code) ||
-          !applyPayment(`paypal:${capture.id}`, accountId, plan)) {
+      const [accountId, plan, count] = String(capture.custom_id ?? unit.custom_id ?? '').split('|');
+      const seats = clampSeats(count);
+      // PayPal and card money can be charged back: the escrow key waits.
+      if (!isPaidPlan(plan) || !paidEnough(plan, seats, capture.amount?.value, capture.amount?.currency_code) ||
+          !applyPayment(`paypal:${capture.id}`, accountId, plan, seats, true)) {
         return message(res, 409, `Payment received but not applied. Keep order ${orderId} and contact support.`);
       }
-      return message(res, 200, `Thank you. ${accountId} is now Pro. Open the app while online.`);
+      const hold = plan === 'LIFETIME' ? ' Your Perpetual Escrow Key unlocks after a 14-day clearing period.' : '';
+      return message(res, 200, `Thank you. ${accountId} is now ${planName(plan)} with ${seats} device(s). Open the app while online.${hold}`);
     } catch (err) {
       return failure(res, err);
     }
@@ -191,11 +214,12 @@ export function registerUpgradeRoutes(app: express.Express) {
       // Plan and amount are read from the invoice itself, not from the notification.
       const invoice = await btcpay(`/invoices/${encodeURIComponent(String(req.body.invoiceId ?? ''))}`);
       const { accountId, plan } = invoice.metadata ?? {};
+      const seats = clampSeats(invoice.metadata?.seats);
       if (invoice.status !== 'Settled' || typeof accountId !== 'string' || !isPaidPlan(plan) ||
-          !paidEnough(plan, invoice.amount, invoice.currency)) {
+          !paidEnough(plan, seats, invoice.amount, invoice.currency)) {
         return res.json({ ok: true, ignored: true });
       }
-      return res.json({ ok: true, applied: applyPayment(`btcpay:${invoice.id}`, accountId, plan) });
+      return res.json({ ok: true, applied: applyPayment(`btcpay:${invoice.id}`, accountId, plan, seats, false) });
     } catch (err) {
       console.error('BTCPay webhook failed:', err);
       return res.status(502).json({ error: 'Try again' });

@@ -23,6 +23,12 @@ export interface Account {
   /** Paid-through date of a MONTHLY plan; 0 otherwise. */
   tierExpiresAt: number;
   boundDevices: BoundDevice[];
+  /** Paid concurrent devices (1-8); absent = 1. Free accounts always have 1. */
+  seats?: number;
+  /** T3 only: the Perpetual Escrow Key may be handed out. */
+  escrowReleased?: boolean;
+  /** Card payments: when the hold ends by itself; 0 or absent = no running hold. */
+  escrowHoldUntil?: number;
 }
 
 export interface Lease {
@@ -41,8 +47,11 @@ export interface Lease {
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 export const MONTHLY_MS = 35 * DAY_MS;
-export const LIFETIME_MS = 365 * DAY_MS;
-export const MAX_DEVICES: Record<PlanType, number> = { FREE: 1, MONTHLY: 2, LIFETIME: 3 };
+export const LIFETIME_MS = 5 * 365 * DAY_MS;
+export const MAX_SEATS = 8;
+export const clampSeats = (value: unknown) => Math.min(MAX_SEATS, Math.max(1, Math.floor(Number(value)) || 1));
+export const maxDevicesOf = (account: Account | undefined, plan: PlanType) =>
+  plan === 'FREE' ? 1 : clampSeats(account?.seats);
 
 const SECRET_PATH = path.resolve(__dirname, '..', 'lease.secret');
 let secret = '';
@@ -88,6 +97,8 @@ function leaseKey(): crypto.KeyObject {
 }
 
 export const leaseKeyPath = KEY_PATH;
+
+export const signText = (text: string) => crypto.sign(null, Buffer.from(text, 'utf8'), leaseKey());
 
 /** Raw 32-byte public key, base64: the last 32 bytes of the SPKI encoding. */
 export const leasePublicKey = () =>
@@ -148,7 +159,7 @@ export const newAccountId = () => `PX-${String(crypto.randomInt(1_000_000)).padS
 
 /** The devices that may use the account, most recently seen first. A smaller plan drops the rest. */
 export function allowedDevices(account: Account, plan: PlanType): BoundDevice[] {
-  return [...account.boundDevices].sort((a, b) => b.lastSeenAt - a.lastSeenAt).slice(0, MAX_DEVICES[plan]);
+  return [...account.boundDevices].sort((a, b) => b.lastSeenAt - a.lastSeenAt).slice(0, maxDevicesOf(account, plan));
 }
 
 /** Signs a device in. A full account loses the device that was seen longest ago. */
@@ -157,7 +168,7 @@ export function bindDevice(account: Account, plan: PlanType, deviceId: string, l
   const others = account.boundDevices
     .filter((d) => d.deviceId !== deviceId)
     .sort((a, b) => b.lastSeenAt - a.lastSeenAt)
-    .slice(0, MAX_DEVICES[plan] - 1);
+    .slice(0, maxDevicesOf(account, plan) - 1);
   account.boundDevices = [...others, { deviceId, label, lastSeenAt: now, boundAt: now }];
 }
 
@@ -174,12 +185,12 @@ export function signLease(account: Account, plan: PlanType, deviceId: string): L
     pinHash: account.pinHash,
     tier: plan === 'FREE' ? ('FREE' as const) : ('PRO' as const),
     planType: plan,
-    maxDevices: MAX_DEVICES[plan],
+    maxDevices: maxDevicesOf(account, plan),
     // In sign-in order, so "Device 1 of 2" stays put.
     allowedDeviceIds: [...allowed].sort((a, b) => a.boundAt - b.boundAt).map((d) => d.deviceId),
     issuedAt: allowed.find((d) => d.deviceId === deviceId)?.boundAt ?? now,
     renewedAt: now,
     tierExpiresAt: plan === 'FREE' ? 0 : plan === 'MONTHLY' ? account.tierExpiresAt : now + LIFETIME_MS,
   };
-  return { ...body, sig: crypto.sign(null, Buffer.from(leasePayload(body), 'utf8'), leaseKey()).toString('base64') };
+  return { ...body, sig: signText(leasePayload(body)).toString('base64') };
 }

@@ -205,7 +205,7 @@ namespace ProxNodeServerManager
         readonly string serverDir;
         readonly Service liveKit, server;
         Label lblLk, lblSrv, lblRooms;
-        ListView lvRooms, lvUsers, lvVouchers;
+        ListView lvRooms, lvUsers, lvVouchers, lvRevoked;
         TextBox txtUser, txtPass, txtChan, txtPin;
         ComboBox cmbPlan;
         NumericUpDown numCodes;
@@ -215,6 +215,8 @@ namespace ProxNodeServerManager
         bool fetching, filling;
         int edits; // a state fetched before the latest edit is stale and gets dropped
         int freeMinutes = 30;
+        readonly Dictionary<string, string> escrowKeys = new Dictionary<string, string>();
+        readonly Dictionary<string, int> seatCounts = new Dictionary<string, int>();
 
         static string ResolveServerDir()
         {
@@ -421,8 +423,8 @@ namespace ProxNodeServerManager
                 Row(MakeButton("Refresh", Gray, RefreshState), lblRooms));
 
             // Users
-            lvUsers = MakeList("Account ID", "Username", "Callsign", "Plan", "Devices", "Expires", "WAN Today", "Online");
-            int[] widths = { 90, 130, 130, 90, 60, 85, 160, 55 };
+            lvUsers = MakeList("Account ID", "Username", "Callsign", "Plan", "Devices", "Expires", "WAN Today", "Online", "Escrow Key");
+            int[] widths = { 90, 120, 110, 90, 60, 85, 150, 55, 75 };
             for (int i = 0; i < widths.Length; i++) lvUsers.Columns[i].Width = widths[i];
             txtUser = MakeText();
             txtPass = MakeText();
@@ -438,18 +440,23 @@ namespace ProxNodeServerManager
                 Row(MakeLabel("Selected:"),
                     MakeButton("T1 FREE", Gray, delegate { SetTier("FREE"); }),
                     MakeButton("T2 PRO", Green, delegate { SetTier("MONTHLY"); }),
-                    MakeButton("T2 LIFETIME", Green, delegate { SetTier("LIFETIME"); }),
+                    MakeButton("T3 LIFETIME", Green, delegate { SetTier("LIFETIME"); }),
                     MakeButton("Reset Quota", Amber, delegate { UserAction("POST", "/wan-reset", null); }),
                     MakeButton("+30 Days", Blue, delegate { UserAction("POST", "/extend", null); }),
                     MakeButton("Clear Devices", Gray, delegate { UserAction("POST", "/clear-devices", "Sign out every device of {0}?"); }),
-                    MakeButton("Remove", Red, delegate { UserAction("DELETE", "", "Remove {0}?"); })));
+                    MakeButton("Remove", Red, delegate { UserAction("DELETE", "", "Remove {0}?"); })),
+                Row(MakeLabel("Seats (1–8):"),
+                    MakeButton("-", Gray, delegate { ChangeSeats(-1); }),
+                    MakeButton("+", Gray, delegate { ChangeSeats(1); }),
+                    MakeButton("Approve Escrow", Amber, delegate { UserAction("POST", "/approve-escrow", "Release the Perpetual Escrow Key of {0}? It works offline forever."); }),
+                    MakeButton("Copy Escrow Key", Gray, CopyEscrowKey)));
 
             // Vouchers
             lvVouchers = MakeList("Unused Code", "Plan", "Created");
             lvVouchers.Columns[0].Width = 220;
             cmbPlan = new ComboBox();
             cmbPlan.DropDownStyle = ComboBoxStyle.DropDownList;
-            cmbPlan.Items.AddRange(new object[] { "T2 PRO", "T2 LIFETIME" });
+            cmbPlan.Items.AddRange(new object[] { "T2 PRO", "T3 LIFETIME" });
             cmbPlan.SelectedIndex = 0;
             cmbPlan.Margin = new Padding(3, 6, 10, 3);
             numCodes = new NumericUpDown();
@@ -462,9 +469,15 @@ namespace ProxNodeServerManager
                     MakeButton("Generate", Blue, Generate),
                     MakeButton("Copy Selected", Gray, CopyCode)));
 
+            // Revoked accounts
+            lvRevoked = MakeList("Account ID", "Account Hash", "Revoked", "Status");
+            lvRevoked.Columns[3].Width = 280;
+            TabPage revoked = MakeTab("Revoked Accounts", lvRevoked,
+                Row(MakeButton("Remove from List", Red, RemoveRevoked)));
+
             TabControl tabs = new TabControl();
             tabs.Dock = DockStyle.Fill;
-            tabs.TabPages.AddRange(new TabPage[] { dashboard, users, vouchers });
+            tabs.TabPages.AddRange(new TabPage[] { dashboard, users, vouchers, revoked });
 
             logs = new RichTextBox();
             logs.Dock = DockStyle.Fill;
@@ -634,6 +647,7 @@ namespace ProxNodeServerManager
                     lvRooms.Items.Clear();
                     lvUsers.Items.Clear();
                     lvVouchers.Items.Clear();
+                    lvRevoked.Items.Clear();
                     lblRooms.Text = "Waiting for server (" + error + ")";
                 });
         }
@@ -659,7 +673,7 @@ namespace ProxNodeServerManager
         static string PlanLabel(object plan)
         {
             string p = Convert.ToString(plan);
-            return p == "FREE" ? "T1 FREE" : p == "MONTHLY" ? "T2 PRO" : "T2 LIFETIME";
+            return p == "FREE" ? "T1 FREE" : p == "MONTHLY" ? "T2 PRO" : "T3 LIFETIME";
         }
 
         static string Date(object ms)
@@ -714,6 +728,8 @@ namespace ProxNodeServerManager
             }).ToList();
             Fill(lvRooms, rooms);
 
+            escrowKeys.Clear();
+            seatCounts.Clear();
             Fill(lvUsers, Records(state, "users").Select(u =>
             {
                 string name = Convert.ToString(u["username"]);
@@ -723,6 +739,9 @@ namespace ProxNodeServerManager
                 string quota = Convert.ToString(u["tier"]) == "free"
                     ? used + "m of " + freeMinutes + "m (" + Math.Max(0, freeMinutes - used) + "m left)"
                     : "Unlimited" + (used > 0 ? " (" + used + "m used)" : "");
+                bool released = u.ContainsKey("escrowReleased") && Convert.ToBoolean(u["escrowReleased"]);
+                if (released) escrowKeys[name] = Convert.ToString(u["escrowKey"]);
+                seatCounts[name] = Convert.ToInt32(u["maxDevices"]);
                 return MakeItem(name,
                     id.Length > 0 ? id : "-",
                     name,
@@ -731,8 +750,18 @@ namespace ProxNodeServerManager
                     id.Length > 0 ? u["devices"] + "/" + u["maxDevices"] : "-",
                     plan == "MONTHLY" ? Date(u["tierExpiresAt"]) : plan == "LIFETIME" ? "Never" : "-",
                     quota,
-                    Convert.ToBoolean(u["online"]) ? "Yes" : "");
+                    Convert.ToBoolean(u["online"]) ? "Yes" : "",
+                    plan != "LIFETIME" ? "-" : released ? "Released" : "HELD");
             }).ToList());
+
+            // A server from before this version sends no list.
+            if (state.ContainsKey("revoked"))
+                Fill(lvRevoked, Records(state, "revoked").Select(r =>
+                {
+                    string id = Convert.ToString(r["accountId"]);
+                    return MakeItem(id, id, Convert.ToString(r["accountHash"]), Date(r["revokedAt"]),
+                        "Reset Confirmed (" + r["confirmed"] + "/" + r["total"] + " devices)");
+                }).ToList());
 
             Fill(lvVouchers, Records(state, "vouchers").Select(v =>
                 MakeItem(Convert.ToString(v["code"]), Convert.ToString(v["code"]), PlanLabel(v["plan"]), Date(v["createdAt"]))).ToList());
@@ -765,6 +794,34 @@ namespace ProxNodeServerManager
             Dictionary<string, object> body = new Dictionary<string, object>();
             body["planType"] = plan;
             Edit("POST", "/admin/api/users/" + Esc(name) + "/tier", body, "Set " + name + " to " + PlanLabel(plan), null);
+        }
+
+        void ChangeSeats(int step)
+        {
+            string name = SelectedUser();
+            if (name == null || !seatCounts.ContainsKey(name)) return;
+            int seats = Math.Max(1, Math.Min(8, seatCounts[name] + step));
+            if (seats == seatCounts[name]) return;
+            Dictionary<string, object> body = new Dictionary<string, object>();
+            body["seats"] = seats;
+            Edit("POST", "/admin/api/users/" + Esc(name) + "/seats", body, "Set " + name + " to " + seats + " seat(s)", null);
+        }
+
+        void CopyEscrowKey()
+        {
+            string name = SelectedUser();
+            if (name == null) return;
+            if (!escrowKeys.ContainsKey(name)) { Warn("No released escrow key for " + name + "."); return; }
+            CopyText(escrowKeys[name]);
+            AppendLog("SYSTEM", "Escrow key of " + name + " copied to the clipboard.");
+        }
+
+        void RemoveRevoked()
+        {
+            if (lvRevoked.SelectedItems.Count == 0) { Warn("Select an account in the list first."); return; }
+            string id = lvRevoked.SelectedItems[0].Text;
+            if (!Confirm("Remove " + id + " from the revocation list? Phones that have not heard it keep their key.")) return;
+            Edit("DELETE", "/admin/api/revocations/" + Esc(id), null, "Remove " + id + " from the revocation list", null);
         }
 
         void SaveUser()

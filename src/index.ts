@@ -18,6 +18,7 @@ import {
 } from './store';
 import { allowedDevices, leaseKeyPath, leasePublicKey, participantId, usernameOf } from './accounts';
 import { heartbeatLease } from './auth';
+import { revocationList } from './escrow';
 import { registerUpgradeRoutes } from './upgrade';
 
 const app = express();
@@ -478,7 +479,14 @@ app.get('/rooms', async (req, res) => {
   const kicked = owner ? isKicked(owner, token) : false;
   const device = sessionDevices.get(token);
   const lease = user && device ? heartbeatLease(user, device) : null;
+  let revocations: ReturnType<typeof revocationList> | undefined;
+  try {
+    revocations = revocationList();
+  } catch (err) {
+    console.error('Failed to read revocations.json:', err);
+  }
   res.json({
+    revocations,
     ...(user ? { tier: user.tier, wanRemainingSec: wanRemaining(user) } : {}),
     ...(lease ? { lease } : {}),
     ...(kicked ? { loggedOut: 'device_limit' } : {}),

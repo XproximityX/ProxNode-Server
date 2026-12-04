@@ -13,7 +13,8 @@ import {
   updateUsers,
   wanUsedToday,
 } from './store';
-import { MAX_DEVICES, MONTHLY_MS, PlanType, hashPin } from './accounts';
+import { Account, MAX_SEATS, MONTHLY_MS, PlanType, clampSeats, hashPin, maxDevicesOf } from './accounts';
+import { escrowIsReleased, escrowKey, revokeAccount, revokedAccounts, unrevokeAccount } from './escrow';
 import { uniqueAccountId } from './auth';
 import { BillingError, applyPlan, createVouchers, isPaidPlan, unusedVouchers } from './billing';
 
@@ -44,6 +45,8 @@ button{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:8px 14px
 .tier.on.free{background:#52525b}
 .tier.on.pro{background:#16a34a}
 .tier.on.monthly{background:#0d9488}
+.seats{display:inline-flex;align-items:center;gap:4px;font-size:12px;color:#a1a1aa}
+.key{font-family:monospace;font-size:11px;word-break:break-all;user-select:all;color:#a1a1aa}
 .quota{background:#b45309;padding:4px 10px;font-size:12px}
 button:disabled{opacity:.5;cursor:wait}
 .acts{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
@@ -82,7 +85,7 @@ select{background:#18181b;border:1px solid #3f3f46;color:#fff;padding:8px;border
   <div class="card">
     <h3>Generate Voucher</h3>
     <div class="row">
-      <select id="vp"><option value="MONTHLY">T2 PRO</option><option value="LIFETIME">T2 LIFETIME</option></select>
+      <select id="vp"><option value="MONTHLY">T2 PRO</option><option value="LIFETIME">T3 LIFETIME</option></select>
       <input id="vn" type="number" min="1" max="50" value="1" style="max-width:90px"/>
       <button id="vBtn">Generate</button>
     </div>
@@ -98,6 +101,10 @@ select{background:#18181b;border:1px solid #3f3f46;color:#fff;padding:8px;border
     </div>
     <div id="msg"></div>
     <div id="ul"></div>
+  </div>
+  <div class="card">
+    <h3>Revoked Accounts</h3>
+    <div id="rl"></div>
   </div>
 </div>
 <script>
@@ -140,6 +147,11 @@ select{background:#18181b;border:1px solid #3f3f46;color:#fff;padding:8px;border
       freeWanMinutes = s.freeWanMinutes;
       document.getElementById('vc').textContent = 'Unused codes: ' + s.vouchers.length +
         s.vouchers.slice(0, 10).map(function (v) { return ' | ' + v.code + ' ' + labels[v.plan]; }).join('');
+      document.getElementById('rl').innerHTML = s.revoked.map(function (r) {
+        return '<div class="item"><div><b>' + esc(r.accountId) + '</b> <span class="meta">' + esc(r.accountHash) + ' · ' +
+          new Date(r.revokedAt).toISOString().slice(0, 10) + ' · Reset Confirmed (' + r.confirmed + '/' + r.total + ' devices)</span></div>' +
+          '<button class="del" data-id="' + esc(r.accountId) + '">Remove from List</button></div>';
+      }).join('') || '<p class="meta">None</p>';
       // A click in flight keeps its row as it is: the 5 s refresh must not re-enable a pending button.
       if (busy) return;
       document.getElementById('ul').innerHTML = s.users.map(userRow).join('');
@@ -148,7 +160,7 @@ select{background:#18181b;border:1px solid #3f3f46;color:#fff;padding:8px;border
 
   var freeWanMinutes = 30;
   var busy = 0;
-  var labels = { FREE: 'T1 FREE', MONTHLY: 'T2 PRO', LIFETIME: 'T2 LIFETIME' };
+  var labels = { FREE: 'T1 FREE', MONTHLY: 'T2 PRO', LIFETIME: 'T3 LIFETIME' };
   var cls = { FREE: 'free', MONTHLY: 'monthly', LIFETIME: 'pro' };
 
   function userRow(u) {
@@ -166,17 +178,23 @@ select{background:#18181b;border:1px solid #3f3f46;color:#fff;padding:8px;border
       (u.accountId ? esc(u.accountId) : 'no account ID') + ' · ' + labels[u.planType] + ' · ' +
       (u.accountId ? u.devices + '/' + u.maxDevices + ' devices · ' : '') +
       (u.planType === 'MONTHLY' ? 'expires ' + new Date(u.tierExpiresAt).toISOString().slice(0, 10) + ' · ' : '') +
-      (u.planType === 'LIFETIME' ? 'no expiry · ' : '') +
+      (u.planType === 'LIFETIME' ? 'no expiry · escrow ' + (u.escrowReleased ? 'released' : 'HELD') + ' · ' : '') +
       (isFree
         ? 'WAN ' + used + 'm / ' + freeWanMinutes + 'm (' + Math.max(0, freeWanMinutes - used) + 'm left)'
         : 'WAN unlimited' + (used ? ' (' + used + 'm used today)' : '')) +
-      '</span></div><div class="acts">' +
+      '</span>' + (u.escrowKey ? '<details><summary class="meta">Perpetual Escrow Key</summary><div class="key">' + esc(u.escrowKey) + '</div></details>' : '') +
+      '</div><div class="acts">' +
+      '<span class="seats">Seats (1–8) ' +
+      '<button class="small" data-action="seats" data-seats="' + (u.maxDevices - 1) + '" data-name="' + name + '"' + (isFree || u.maxDevices <= 1 ? ' data-off="1" disabled' : '') + '>-</button>' +
+      '<b>' + u.maxDevices + '</b>' +
+      '<button class="small" data-action="seats" data-seats="' + (u.maxDevices + 1) + '" data-name="' + name + '"' + (isFree || u.maxDevices >= 8 ? ' data-off="1" disabled' : '') + '>+</button></span>' +
+      (u.planType === 'LIFETIME' && !u.escrowReleased ? '<button class="small" data-action="escrow" data-name="' + name + '">Approve Escrow Key</button>' : '') +
       '<span class="tiers">' + tiers + '</span>' +
       '<button class="quota" title="Set WAN use for today back to 0 (' + freeWanMinutes + ' minutes left)" ' +
       'data-action="quota" data-name="' + name + '">Reset ' + freeWanMinutes + 'm</button>' +
       (u.accountId
         ? '<button class="small" data-action="extend" data-name="' + name + '"' + (u.planType === 'LIFETIME' ? ' data-off="1" disabled' : '') + '>+30d</button>' +
-          '<button class="small" data-action="lifetime" data-name="' + name + '"' + (u.planType === 'LIFETIME' ? ' data-off="1" disabled' : '') + '>Set Lifetime</button>' +
+          '<button class="small" data-action="lifetime" data-name="' + name + '"' + (u.planType === 'LIFETIME' ? ' data-off="1" disabled' : '') + '>Set T3</button>' +
           '<button class="small" data-action="cleardev" data-name="' + name + '">Clear Devices</button>'
         : '') +
       '<button class="del" data-action="deluser" data-name="' + name + '">Remove</button></div></div>';
@@ -274,17 +292,27 @@ select{background:#18181b;border:1px solid #3f3f46;color:#fff;padding:8px;border
     var base = '/admin/api/users/' + encodeURIComponent(btn.dataset.name);
     if (btn.dataset.action === 'tier') {
       userAction(btn, base + '/tier', 'POST', '', { planType: btn.dataset.plan });
+    } else if (btn.dataset.action === 'seats') {
+      userAction(btn, base + '/seats', 'POST', '', { seats: Number(btn.dataset.seats) });
+    } else if (btn.dataset.action === 'escrow') {
+      userAction(btn, base + '/approve-escrow', 'POST', 'Release the Perpetual Escrow Key of ' + btn.dataset.name + '? It works offline forever.');
     } else if (btn.dataset.action === 'quota') {
       userAction(btn, base + '/wan-reset', 'POST');
     } else if (btn.dataset.action === 'extend') {
       userAction(btn, base + '/extend', 'POST');
     } else if (btn.dataset.action === 'lifetime') {
-      userAction(btn, base + '/lifetime', 'POST', 'Give ' + btn.dataset.name + ' Pro Lifetime?');
+      userAction(btn, base + '/lifetime', 'POST', 'Give ' + btn.dataset.name + ' T3 LIFETIME?');
     } else if (btn.dataset.action === 'cleardev') {
       userAction(btn, base + '/clear-devices', 'POST', 'Sign out every device of ' + btn.dataset.name + '?');
     } else if (btn.dataset.action === 'deluser') {
       userAction(btn, base, 'DELETE', 'Remove ' + btn.dataset.name + '?');
     }
+  });
+
+  document.getElementById('rl').addEventListener('click', function (e) {
+    var btn = e.target.closest('[data-id]');
+    if (!btn || !confirm('Remove ' + btn.dataset.id + ' from the revocation list? Phones that have not heard it keep their key.')) return;
+    api('/admin/api/revocations/' + encodeURIComponent(btn.dataset.id), { method: 'DELETE' }).then(load);
   });
 
   if (adminKey) {
@@ -309,6 +337,22 @@ interface AdminDeps {
   wanPendingSec: (user: string) => number;
   /** Drops that unwritten presence, so a quota reset is not undone by the next flush. */
   clearWanPending: (user: string) => void;
+}
+
+const RANK: Record<PlanType, number> = { FREE: 0, MONTHLY: 1, LIFETIME: 2 };
+
+/** A users.txt account that never signed in through /auth has no record to hold paid settings. */
+function ensureAccount(users: Map<string, UserRecord>, user: UserRecord): Account {
+  user.account ??= {
+    accountId: uniqueAccountId(users),
+    callsign: user.username,
+    pinHash: hashPin(user.password),
+    recoveryKeyHash: '',
+    planType: planOf(user),
+    tierExpiresAt: 0,
+    boundDevices: [],
+  };
+  return user.account;
 }
 
 export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
@@ -342,7 +386,11 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
       accountId: u.account?.accountId ?? '',
       callsign: u.account?.callsign ?? '',
       devices: u.account?.boundDevices.length ?? 0,
-      maxDevices: MAX_DEVICES[planOf(u)],
+      maxDevices: maxDevicesOf(u.account, planOf(u)),
+      escrowReleased: planOf(u) === 'LIFETIME' && Boolean(u.account && escrowIsReleased(u.account)),
+      escrowKey: planOf(u) === 'LIFETIME' && u.account && escrowIsReleased(u.account)
+        ? escrowKey(u.account.accountId, maxDevicesOf(u.account, 'LIFETIME'))
+        : '',
       tierExpiresAt: u.account?.tierExpiresAt ?? 0,
       wanUsedSec: Math.min(FREE_WAN_SEC, wanUsedToday(u) + (u.tier === 'free' ? deps.wanPendingSec(key) : 0)),
     };
@@ -357,6 +405,7 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
       freeWanMinutes: FREE_WAN_SEC / 60,
       users: Array.from(loadUsers().values()).map((u) => userView(u, online)),
       vouchers: unusedVouchers(),
+      revoked: revokedAccounts(),
       rooms,
     });
   });
@@ -386,40 +435,46 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
   });
 
   /**
-   * Sets { planType }; without one, cycles T1 FREE -> T2 PRO (MONTHLY, 35 days) -> T2 LIFETIME -> T1 FREE.
+   * Sets { planType }; without one, cycles T1 FREE -> T2 PRO (MONTHLY, 35 days) -> T3 LIFETIME -> T1 FREE.
+   * A downgrade puts the account on the signed revocation list.
    * Takes effect on the user's next request: every check reads users.txt.
    */
   app.post('/admin/api/users/:u/tier', auth, (req, res) => {
     const wanted: unknown = req.body?.planType;
     if (wanted !== undefined && wanted !== 'FREE' && wanted !== 'MONTHLY' && wanted !== 'LIFETIME') {
-      return res.status(400).json({ error: 'Choose T1 FREE, T2 PRO or T2 LIFETIME' });
+      return res.status(400).json({ error: 'Choose T1 FREE, T2 PRO or T3 LIFETIME' });
     }
     let updated: UserRecord | null = null;
+    let previous = 'FREE' as PlanType;
+    let devices: string[] = [];
     updateUsers((users) => {
       const user = users.get(String(req.params.u ?? '').toLowerCase());
       if (!user) return;
       const plan = planOf(user);
       const next: PlanType = wanted ?? (plan === 'FREE' ? 'MONTHLY' : plan === 'MONTHLY' ? 'LIFETIME' : 'FREE');
+      previous = plan;
+      devices = user.account?.boundDevices.map((d) => d.deviceId) ?? [];
+      // Before the tier changes: a record created here must remember the old plan.
+      if (next === 'MONTHLY' || next !== plan) ensureAccount(users, user);
       user.tier = next === 'FREE' ? 'free' : 'pro';
-      // A users.txt account that never signed in through /auth needs a record to hold a monthly expiry.
-      if (!user.account && next === 'MONTHLY') {
-        user.account = {
-          accountId: uniqueAccountId(users),
-          callsign: user.username,
-          pinHash: hashPin(user.password),
-          recoveryKeyHash: '',
-          planType: next,
-          tierExpiresAt: 0,
-          boundDevices: [],
-        };
-      }
       if (user.account) {
         user.account.planType = next;
         user.account.tierExpiresAt = next === 'MONTHLY' ? Date.now() + MONTHLY_MS : 0;
+        if (next === 'FREE') user.account.seats = 1;
+        // An admin grant of T3 releases the key at once; choosing the current plan again changes nothing.
+        if (next !== plan) {
+          user.account.escrowReleased = next === 'LIFETIME';
+          user.account.escrowHoldUntil = 0;
+        }
       }
       updated = { ...user };
     });
     const u = updated as UserRecord | null;
+    if (u?.account) {
+      const next = planOf(u);
+      if (RANK[next] < RANK[previous]) revokeAccount(u.account.accountId, devices);
+      else if (next === 'LIFETIME') unrevokeAccount(u.account.accountId);
+    }
     return u
       ? res.json({ ok: true, tier: u.tier, user: userView(u, onlineUsers()) })
       : res.status(404).json({ error: 'Not found' });
@@ -452,7 +507,7 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
       }
     });
 
-  planAction('extend', (name) => applyPlan(name, 'MONTHLY', 30 * 24 * 60 * 60 * 1000));
+  planAction('extend', (name) => applyPlan(name, 'MONTHLY', { monthlyMs: 30 * 24 * 60 * 60 * 1000 }));
   planAction('lifetime', (name) => applyPlan(name, 'LIFETIME'));
   /** Every bound device is signed out at its next poll and may sign in again. */
   planAction('clear-devices', (name) => {
@@ -467,20 +522,62 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
     return cleared;
   });
 
+  app.post('/admin/api/users/:u/seats', auth, (req, res) => {
+    const seats = Number(req.body?.seats);
+    if (!Number.isInteger(seats) || seats < 1 || seats > MAX_SEATS) return res.status(400).json({ error: 'Seats must be 1-8' });
+    let updated: UserRecord | null = null;
+    let free = false;
+    updateUsers((users) => {
+      const user = users.get(String(req.params.u ?? '').toLowerCase());
+      if (!user) return;
+      free = planOf(user) === 'FREE';
+      if (!free) ensureAccount(users, user).seats = clampSeats(seats);
+      updated = { ...user };
+    });
+    const u = updated as UserRecord | null;
+    if (!u) return res.status(404).json({ error: 'Not found' });
+    if (free) return res.status(409).json({ error: 'T1 FREE is always 1 device' });
+    return res.json({ ok: true, user: userView(u, onlineUsers()) });
+  });
+
+  planAction('approve-escrow', (name) => {
+    let approved: UserRecord | undefined;
+    updateUsers((users) => {
+      const user = users.get(name.toLowerCase());
+      if (!user || planOf(user) !== 'LIFETIME') return;
+      const account = ensureAccount(users, user);
+      account.escrowReleased = true;
+      account.escrowHoldUntil = 0;
+      approved = user;
+    });
+    if (!approved) throw new BillingError(409, 'Only a T3 LIFETIME account has an escrow key');
+    return approved;
+  });
+
+  app.delete('/admin/api/revocations/:id', auth, (req, res) =>
+    unrevokeAccount(String(req.params.id ?? '')) ? res.json({ ok: true }) : res.status(404).json({ error: 'Not listed' }));
+
   app.post('/admin/api/vouchers', auth, (req, res) => {
     const plan = req.body?.plan;
     const count = Number(req.body?.count ?? 1);
     if (!isPaidPlan(plan) || !Number.isInteger(count) || count < 1 || count > 50) {
-      return res.status(400).json({ error: 'Choose T2 PRO or T2 LIFETIME and 1-50 codes' });
+      return res.status(400).json({ error: 'Choose T2 PRO or T3 LIFETIME and 1-50 codes' });
     }
     return res.json({ ok: true, codes: createVouchers(plan, count) });
   });
 
   app.delete('/admin/api/users/:u', auth, (req, res) => {
     const t = String(req.params.u ?? '').toLowerCase();
-    let found = false;
-    updateUsers((users) => { found = users.delete(t); });
-    if (!found) return res.status(404).json({ error: 'Not found' });
+    let removed: UserRecord | undefined;
+    updateUsers((users) => {
+      removed = users.get(t);
+      users.delete(t);
+    });
+    const gone = removed as UserRecord | undefined;
+    if (!gone) return res.status(404).json({ error: 'Not found' });
+    if (gone.account && planOf(gone) !== 'FREE') {
+      revokeAccount(gone.account.accountId, gone.account.boundDevices.map((d) => d.deviceId));
+    }
     for (const [tok, u] of deps.activeSessions.entries()) {
       if (u.toLowerCase() === t) deps.activeSessions.delete(tok);
     }

@@ -14,7 +14,9 @@ import {
   signLease,
   verifyPin,
   verifyRecoveryKey,
+  maxDevicesOf,
 } from './accounts';
+import { escrowIsReleased, escrowKey, recordAck, revocationList } from './escrow';
 import { BillingError, findUser, redeemVoucher } from './billing';
 import { UserRecord, loadUsers, planOf, todayUTC, updateUsers } from './store';
 
@@ -214,6 +216,33 @@ export function registerAuthRoutes(app: express.Express, deps: AuthDeps) {
   }));
 
   app.get('/auth/public-key', (_req, res) => res.json({ alg: 'Ed25519', publicKey: leasePublicKey() }));
+
+  app.get('/auth/revocations', handle(() => revocationList()));
+
+  /** Unauthenticated on purpose: a nearby phone relays the receipt. It only feeds the admin's confirmation count. */
+  app.post('/auth/revocation-ack', handle((req) => {
+    const { deviceId } = readDevice(req);
+    const hash = String(req.body?.accountHash ?? '');
+    const ackedAt = Number(req.body?.ackedAt);
+    if (!/^[0-9a-f]{8}$/.test(hash) || !Number.isFinite(ackedAt)) throw new AuthError(400, 'Invalid receipt');
+    recordAck(hash, deviceId, ackedAt);
+    return { ok: true };
+  }));
+
+  /** The T3 account's Perpetual Escrow Key, only for a device signed in to it. */
+  app.post('/auth/escrow-key', handle((req) => {
+    const { deviceId } = readDevice(req);
+    const user = findUser(loadUsers(), String(req.body?.accountId ?? '').trim());
+    const account = user?.account;
+    if (!user || !account ||
+        !allowedDevices(account, planOf(user)).some((d) => d.deviceId === deviceId) ||
+        !safeEqual(String(req.body?.deviceKey ?? ''), deviceKey(account, deviceId))) {
+      throw new AuthError(401, 'Sign in again', 'sign_in');
+    }
+    if (planOf(user) !== 'LIFETIME') throw new AuthError(403, 'Escrow keys need T3 LIFETIME');
+    if (!escrowIsReleased(account)) return { released: false, holdUntil: account.escrowHoldUntil ?? 0 };
+    return { released: true, escrowKey: escrowKey(account.accountId, maxDevicesOf(account, 'LIFETIME')) };
+  }));
 
   /**
    * Upgrades the account the code is spent on. The lease holds the PIN hash, so it goes only to a request that
