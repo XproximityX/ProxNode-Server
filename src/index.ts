@@ -432,11 +432,14 @@ app.post('/mute-track', async (req, res) => {
   }
 });
 
-app.get('/rooms', async (_req, res) => {
+/** With a session token the reply also carries that account's tier, so an /admin change reaches the app at its next poll. */
+app.get('/rooms', async (req, res) => {
   await syncRoomsFromLiveKit();
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   res.setHeader('Pragma', 'no-cache');
+  const user = getAuthenticatedUser(String(req.headers.authorization ?? ''));
   res.json({
+    ...(user ? { tier: user.tier, wanRemainingSec: wanRemaining(user) } : {}),
     rooms: Array.from(roomCache.values()).map(({ name, numParticipants, participants, freeParticipants, hasPin, permanent }) => ({
       name,
       numParticipants,
