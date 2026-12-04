@@ -22,8 +22,9 @@ const HOUR_MS = 3600_000;
 const CLIENT_MEMORY_HOURS = 72;
 export const DEFAULT_RETENTION_HOURS = 24;
 export const MAX_RETENTION_HOURS = 720;
-const MAX_SERVERS_PER_USER = 8;
-const MAX_SUBCHANNELS = 20;
+export const MAX_SERVERS_PER_USER = 1;
+/** Including Main. */
+export const MAX_SUBCHANNELS_PER_SERVER = 8;
 const MAX_SERVER_NAME = 32;
 const MAX_SUB_NAME = 24;
 /** Same limit as a channel created through /token. */
@@ -221,6 +222,8 @@ export function publicView(server: VoiceServer, subs: SubChannel[], activeCount:
     hasPin: Boolean(server.pin),
     permanent: server.permanent,
     lastActiveAt: server.lastActiveAt,
+    /** All that count against the limit, also those `subs` leaves out. */
+    subChannelCount: server.subChannels.length,
     subChannels: subs.map((sub) => {
       const roomKey = roomKeyOf(server.name, sub.name);
       return {
@@ -243,6 +246,15 @@ export function browseView(activeCount: (key: string) => number) {
     const subs = server.subChannels.filter((sub) => sub.name === MAIN || fresh.includes(sub));
     return [publicView(server, subs, activeCount)];
   });
+}
+
+/**
+ * Names of the servers that count against this user's limit: every one not yet erased, listed or not, and
+ * permanent channels the user made before the server tree.
+ */
+export function ownedServerNames(user: string): string[] {
+  const self = user.toLowerCase();
+  return listServers().filter((s) => s.createdBy.toLowerCase() === self).map((s) => s.name);
 }
 
 /** Exact server or room name, whether listed or not. */
@@ -293,8 +305,8 @@ export function createServer(input: Record<string, unknown>, user: string, taken
   if (visibility !== 'public' && visibility !== 'unlisted') throw new TreeError(400, 'Visibility must be public or unlisted');
   const pin = String(input.pin ?? '').trim();
   if (pin && !/^\d{4}$/.test(pin)) throw new TreeError(400, 'The PIN must be 4 digits, or leave it empty');
-  if (stored.filter((s) => !s.legacy && s.createdBy.toLowerCase() === user.toLowerCase()).length >= MAX_SERVERS_PER_USER) {
-    throw new TreeError(403, `You already have ${MAX_SERVERS_PER_USER} servers`);
+  if (ownedServerNames(user).length >= MAX_SERVERS_PER_USER) {
+    throw new TreeError(403, `Your plan allows ${MAX_SERVERS_PER_USER} server per account.`);
   }
   assertFreeKey(name, taken);
   const now = Date.now();
@@ -321,7 +333,9 @@ export function addSubChannel(serverId: string, rawName: unknown, pin: string, u
   if (server.pin && server.pin !== pin) throw new TreeError(403, `PIN required or incorrect for server "${server.name}".`);
   const name = cleanName(rawName, 'Sub-channel name', MAX_SUB_NAME);
   if (name.toLowerCase() === MAIN.toLowerCase()) throw new TreeError(409, 'Every server already has Main');
-  if (server.subChannels.length >= MAX_SUBCHANNELS) throw new TreeError(403, `A server holds ${MAX_SUBCHANNELS} channels at most`);
+  if (server.subChannels.length >= MAX_SUBCHANNELS_PER_SERVER) {
+    throw new TreeError(403, `Maximum of ${MAX_SUBCHANNELS_PER_SERVER} sub-channels per server reached.`);
+  }
   assertFreeKey(roomKeyOf(server.name, name), taken);
   const now = Date.now();
   let entry = server.permanent ? overlayOf(server.name) : stored.find((s) => s.id === serverId);

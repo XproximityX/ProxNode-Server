@@ -25,10 +25,10 @@ import {
   VoiceServer,
   addSubChannel,
   browseView,
-  clashesOnMesh,
   createServer,
   emptyRetentionHours,
   lookupServer,
+  ownedServerNames,
   publicView,
   purgeExpired,
   touchRooms,
@@ -48,7 +48,6 @@ const API_SECRET = 'secret';
 const roomService = new RoomServiceClient(LIVEKIT_URL, API_KEY, API_SECRET);
 
 const MAX_FREE_PER_CHANNEL = 4;
-const MAX_OWNED_CHANNELS = 8;
 const PROXY_PREFIX = 'proxy-';
 const SEAT_HOLD_MS = 15000;
 const REGISTER_LIMIT = 5;
@@ -384,12 +383,14 @@ app.post('/token', async (req, res) => {
 
   const roomName = String(req.body?.roomName ?? '').trim();
   const pin = String(req.body?.pin ?? '').trim();
-  const mode = req.body?.mode === 'create' ? 'create' : 'join';
   if (!roomName) return res.status(400).json({ error: 'Room name is required' });
 
   const key = roomName.toLowerCase();
   const isFree = user.tier === 'free';
-  if (isFree && mode === 'create') return res.status(403).json({ error: 'Creating channels needs ProxChat Pro.' });
+  // This endpoint only joins. Apps from before the server browser still ask it to create.
+  if (req.body?.mode === 'create') {
+    return res.status(403).json({ error: 'Create servers and sub-channels in the Servers browser. Update ProxChat.' });
+  }
   // Free accounts may join any existing channel (with its PIN) on their daily minutes. The app offers only
   // those it detects over BLE; the server cannot check that.
 
@@ -398,60 +399,24 @@ app.post('/token', async (req, res) => {
     const existing = findRoom(key);
     const canonicalName = existing ? existing.name : roomName;
 
-    if (mode === 'join') {
-      if (!existing) return res.status(404).json({ error: `Channel "${roomName}" does not exist. Tap Create first.` });
-      const requiredPin = pinFor(key);
-      if (requiredPin !== undefined && requiredPin !== pin) {
-        return res.status(403).json({ error: `PIN required or incorrect for channel "${canonicalName}".` });
-      }
-      if (isFree) {
-        const current = loadUsers().get(user.username.toLowerCase()) ?? user;
-        if ((wanRemaining(current) ?? 1) <= 0) {
-          return res.status(403).json({ error: 'Your 30 free WAN minutes for today are used up. The BLE mesh still works.' });
-        }
-        if (!takeFreeSeat(user.username, key)) {
-          return res.status(403).json({ error: `${canonicalName} already has ${MAX_FREE_PER_CHANNEL} Free devices.` });
-        }
-      }
-      if (existing.permanent) {
-        await roomService.createRoom({ name: canonicalName, emptyTimeout: 300 }).catch(() => {});
-      }
-      touchRooms([key]);
+    if (!existing) return res.status(404).json({ error: `Channel "${roomName}" does not exist.` });
+    const requiredPin = pinFor(key);
+    if (requiredPin !== undefined && requiredPin !== pin) {
+      return res.status(403).json({ error: `PIN required or incorrect for channel "${canonicalName}".` });
     }
-
-    if (mode === 'create') {
-      const exists = `Channel "${canonicalName}" already exists. Use Join instead.`;
-      if (existing) return res.status(409).json({ error: exists });
-      // ':' and line breaks are the separators of channels.txt, '#' marks a comment.
-      if (roomName.length > 40 || /^#| \/ |[:\x00-\x1f\x7f]/.test(roomName)) {
-        return res.status(400).json({ error: 'Invalid channel name' });
+    if (isFree) {
+      const current = loadUsers().get(user.username.toLowerCase()) ?? user;
+      if ((wanRemaining(current) ?? 1) <= 0) {
+        return res.status(403).json({ error: 'Your 30 free WAN minutes for today are used up. The BLE mesh still works.' });
       }
-      if (clashesOnMesh(roomName, takenNames())) {
-        return res.status(409).json({ error: 'That name is too similar to an existing channel. Choose another.' });
+      if (!takeFreeSeat(user.username, key)) {
+        return res.status(403).json({ error: `${canonicalName} already has ${MAX_FREE_PER_CHANNEL} Free devices.` });
       }
-      if (pin.length > 16 || /[:\x00-\x1f\x7f]/.test(pin)) return res.status(400).json({ error: 'Invalid PIN' });
-      let refusal = '';
-      updateChannels((channels) => {
-        const self = user.username.toLowerCase();
-        const owned = Array.from(channels.values()).filter((c) => c.owner.toLowerCase() === self).length;
-        if (channels.has(key)) refusal = exists;
-        else if (owned >= MAX_OWNED_CHANNELS) refusal = `You already own ${MAX_OWNED_CHANNELS} channels.`;
-        else channels.set(key, { name: roomName, pin, owner: user.username });
-      });
-      if (refusal) return res.status(refusal === exists ? 409 : 403).json({ error: refusal });
-      if (pin.length > 0) channelPins.set(key, pin);
-      else channelPins.delete(key);
-      roomCache.set(key, {
-        name: roomName,
-        numParticipants: 1,
-        participants: [user.username],
-        freeParticipants: [],
-        hasPin: pin.length > 0,
-        permanent: true,
-        createdAt: Date.now(),
-      });
-      await roomService.createRoom({ name: roomName, emptyTimeout: 300 });
     }
+    if (existing.permanent) {
+      await roomService.createRoom({ name: canonicalName, emptyTimeout: 300 }).catch(() => {});
+    }
+    touchRooms([key]);
 
     // Free tokens are short-lived so a kept one cannot sidestep the seat and quota checks above.
     const identity = participantId(user.username, sessionDevices.get(bearer(String(req.headers.authorization ?? ''))));
@@ -543,7 +508,11 @@ app.get('/rooms', async (req, res) => {
     tree.get(key)?.server.visibility !== 'unlisted' || room.participants.some((p) => p.toLowerCase() === self));
   res.json({
     revocations,
-    ...(user?.tier === 'pro' ? { servers: browseView(activeCount), emptyRetentionHours: emptyRetentionHours() } : {}),
+    ...(user?.tier === 'pro' ? {
+      servers: browseView(activeCount),
+      ownedServers: ownedServerNames(user.username),
+      emptyRetentionHours: emptyRetentionHours(),
+    } : {}),
     ...(user ? { tier: user.tier, wanRemainingSec: wanRemaining(user) } : {}),
     ...(lease ? { lease } : {}),
     ...(kicked ? { loggedOut: 'device_limit' } : {}),
