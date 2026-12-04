@@ -1,16 +1,27 @@
 import fs from 'fs';
 import path from 'path';
+import type { Account, PlanType } from './accounts';
 
 export type Tier = 'free' | 'pro';
 
 export interface UserRecord {
   username: string;
+  /** Plain password of a users.txt account; '' for accounts created through /auth/register. */
   password: string;
   tier: Tier;
   wanUsedSec: number;
   /** UTC day (YYYY-MM-DD) that wanUsedSec belongs to. */
   wanResetDate: string;
+  account?: Account;
 }
+
+/** accounts.json entry. `legacy` ones only extend a users.txt line, which stays the source of everything else. */
+interface StoredUser extends Omit<UserRecord, 'password'> {
+  legacy: boolean;
+}
+
+export const planOf = (u: UserRecord): PlanType =>
+  u.tier === 'free' ? 'FREE' : u.account?.planType === 'MONTHLY' ? 'MONTHLY' : 'LIFETIME';
 
 export interface ChannelRecord {
   name: string;
@@ -19,6 +30,7 @@ export interface ChannelRecord {
 }
 
 export const WHITELIST_PATH = path.resolve(__dirname, '..', 'users.txt');
+export const ACCOUNTS_PATH = path.resolve(__dirname, '..', 'accounts.json');
 export const CHANNELS_PATH = path.resolve(__dirname, '..', 'channels.txt');
 
 /** Free-tier WAN allowance per UTC day. */
@@ -37,15 +49,16 @@ export function atomicWrite(target: string, text: string) {
 }
 
 /** Missing file = empty. Any other read error throws, so an update can never wipe a file it failed to read. */
-function readLines(file: string): string[] {
-  let raw = '';
+function readText(file: string): string {
   try {
-    raw = fs.readFileSync(file, 'utf8');
+    return fs.readFileSync(file, 'utf8');
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    return '';
   }
-  return raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
 }
+
+const readLines = (file: string) => readText(file).split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
 
 /** `user:pass`, `user:pass:tier` or `user:pass:tier:usedSec:date`. Legacy passwords may contain ':'. */
 function parseUser(line: string): UserRecord | null {
@@ -73,6 +86,20 @@ function readUsers() {
     if (u && !users.has(u.username.toLowerCase())) users.set(u.username.toLowerCase(), u);
     else other.push(line);
   }
+  const stored: Record<string, StoredUser> = JSON.parse(readText(ACCOUNTS_PATH) || '{}');
+  for (const [key, { legacy, ...entry }] of Object.entries(stored)) {
+    const line = users.get(key);
+    if (line) line.account = entry.account;
+    else if (!legacy) users.set(key, { ...entry, password: '' });
+  }
+  // A lapsed monthly plan is a free account.
+  for (const u of users.values()) {
+    if (u.account?.planType === 'MONTHLY' && u.account.tierExpiresAt <= Date.now()) {
+      u.tier = 'free';
+      u.account.planType = 'FREE';
+      u.account.tierExpiresAt = 0;
+    }
+  }
   return { users, other };
 }
 
@@ -88,13 +115,17 @@ export function loadUsers(): Map<string, UserRecord> {
   return lastUsers;
 }
 
-/** The only writer of users.txt. Synchronous read-modify-write, so requests cannot interleave. */
+/** The only writer of users.txt and accounts.json. Synchronous read-modify-write, so requests cannot interleave. */
 export function updateUsers(mutate: (users: Map<string, UserRecord>) => void) {
   const { users, other } = readUsers();
   mutate(users);
-  const lines = Array.from(users.values()).map(
-    (u) => `${u.username}:${u.password}:${u.tier}:${Math.round(u.wanUsedSec)}:${u.wanResetDate}`
-  );
+  const stored: Record<string, StoredUser> = {};
+  const lines: string[] = [];
+  for (const [key, { password, ...u }] of users) {
+    if (password) lines.push(`${u.username}:${password}:${u.tier}:${Math.round(u.wanUsedSec)}:${u.wanResetDate}`);
+    if (u.account) stored[key] = { ...u, legacy: Boolean(password) };
+  }
+  atomicWrite(ACCOUNTS_PATH, JSON.stringify(stored, null, 2) + '\n');
   atomicWrite(WHITELIST_PATH, [...other, ...lines].join('\n') + '\n');
 }
 

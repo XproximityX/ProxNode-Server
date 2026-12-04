@@ -1,4 +1,5 @@
 ﻿import { registerAdminRoutes } from './admin';
+import { registerAuthRoutes } from './auth';
 import express from 'express';
 import cors from 'cors';
 import crypto from 'crypto';
@@ -11,9 +12,12 @@ import {
   loadUsers,
   todayUTC,
   updateChannels,
+  planOf,
   updateUsers,
   wanUsedToday,
 } from './store';
+import { allowedDevices } from './accounts';
+import { heartbeatLease } from './auth';
 
 const app = express();
 // Behind Caddy: without this every client shares one address and one registration allowance.
@@ -44,6 +48,8 @@ interface CachedRoom {
 }
 
 const activeSessions = new Map<string, string>();
+/** Device behind a session opened through /auth. */
+const sessionDevices = new Map<string, string>();
 const channelPins = new Map<string, string>();
 const roomCache = new Map<string, CachedRoom>();
 /** Free users currently in LiveKit; `pending` is presence time not yet written to users.txt. */
@@ -57,11 +63,21 @@ function sessionUser(token: string): UserRecord | null {
   if (!name) return null;
   const user = loadUsers().get(name.toLowerCase());
   if (!user) activeSessions.delete(token);
-  return user ?? null;
+  // A device dropped by a newer sign-in keeps its token only so that /rooms can tell it why.
+  if (!user || isKicked(user, token)) return null;
+  return user;
 }
 
+function isKicked(user: UserRecord, token: string) {
+  const device = sessionDevices.get(token);
+  if (!device || !user.account) return false;
+  return !allowedDevices(user.account, planOf(user)).some((d) => d.deviceId === device);
+}
+
+const bearer = (authHeader: string) => (authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '');
+
 function getAuthenticatedUser(authHeader: string): UserRecord | null {
-  return sessionUser(authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '');
+  return sessionUser(bearer(authHeader));
 }
 
 /** null = unlimited (pro). */
@@ -71,9 +87,10 @@ function wanRemaining(user: UserRecord): number | null {
   return Math.max(0, Math.round(FREE_WAN_SEC - wanUsedToday(user) - pending));
 }
 
-function openSession(user: UserRecord) {
+function openSession(user: UserRecord, deviceId?: string) {
   const authToken = crypto.randomBytes(24).toString('hex');
   activeSessions.set(authToken, user.username);
+  if (deviceId) sessionDevices.set(authToken, deviceId);
   return { authToken, username: user.username, tier: user.tier, wanRemainingSec: wanRemaining(user) };
 }
 
@@ -205,6 +222,19 @@ async function syncRoomsFromLiveKit() {
 
 setInterval(syncRoomsFromLiveKit, 2500);
 
+/** Null when this address has used up its sign-ups; otherwise a callback that counts a successful one. */
+function registrationSlot(ip: string): (() => void) | null {
+  const now = Date.now();
+  for (const [addr, times] of registrations) {
+    const fresh = times.filter((t) => now - t < REGISTER_WINDOW_MS);
+    if (fresh.length > 0) registrations.set(addr, fresh);
+    else registrations.delete(addr);
+  }
+  const recent = registrations.get(ip) ?? [];
+  if (recent.length >= REGISTER_LIMIT) return null;
+  return () => { registrations.set(ip, [...(registrations.get(ip) ?? []), now]); };
+}
+
 /** True if `username` got (or already has) one of the free seats in `key`. */
 function takeFreeSeat(username: string, key: string): boolean {
   const self = username.toLowerCase();
@@ -229,6 +259,10 @@ app.post('/login', (req, res) => {
   if (!user || user.password !== password) {
     return res.status(401).json({ error: 'Invalid username or password' });
   }
+  // This endpoint knows no devices, so it would sidestep the device limit.
+  if (user.account?.boundDevices.length) {
+    return res.status(401).json({ error: 'Update ProxChat to sign in to this account' });
+  }
   if (user.tier === 'free' && user.wanResetDate !== todayUTC()) {
     try {
       addWanUsage(user.username, 0); // persists the daily reset
@@ -246,23 +280,14 @@ app.post('/register', (req, res) => {
     return res.status(400).json({ error: 'Username must be 3-20 letters, digits, _ or -' });
   }
   // These identities belong to WAN proxies and login-free relays.
-  if (/^(proxy|relay)-/i.test(username)) return res.status(400).json({ error: 'That username is reserved' });
+  if (/^(proxy|relay|px)-/i.test(username)) return res.status(400).json({ error: 'That username is reserved' });
   // users.txt holds one account per line: a line break in a password could inject another account.
   if (password.length < 4 || password.length > 64 || password !== password.trim() || /[\x00-\x1f\x7f]/.test(password)) {
     return res.status(400).json({ error: 'Password must be 4-64 characters without leading or trailing spaces' });
   }
 
-  const ip = req.ip ?? 'unknown';
-  const now = Date.now();
-  for (const [addr, times] of registrations) {
-    const fresh = times.filter((t) => now - t < REGISTER_WINDOW_MS);
-    if (fresh.length > 0) registrations.set(addr, fresh);
-    else registrations.delete(addr);
-  }
-  const recent = registrations.get(ip) ?? [];
-  if (recent.length >= REGISTER_LIMIT) {
-    return res.status(429).json({ error: 'Too many sign-ups from this network. Try again in an hour.' });
-  }
+  const slot = registrationSlot(req.ip ?? 'unknown');
+  if (!slot) return res.status(429).json({ error: 'Too many sign-ups from this network. Try again in an hour.' });
 
   const user: UserRecord = { username, password, tier: 'free', wanUsedSec: 0, wanResetDate: todayUTC() };
   let taken = false;
@@ -276,7 +301,7 @@ app.post('/register', (req, res) => {
     return res.status(500).json({ error: 'Could not create the account. Try again.' });
   }
   if (taken) return res.status(409).json({ error: 'That username is already taken' });
-  registrations.set(ip, [...recent, now]);
+  slot();
   return res.json(openSession(user));
 });
 
@@ -437,9 +462,17 @@ app.get('/rooms', async (req, res) => {
   await syncRoomsFromLiveKit();
   res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
   res.setHeader('Pragma', 'no-cache');
-  const user = getAuthenticatedUser(String(req.headers.authorization ?? ''));
+  const token = bearer(String(req.headers.authorization ?? ''));
+  const user = sessionUser(token);
+  const name = activeSessions.get(token);
+  const owner = name ? loadUsers().get(name.toLowerCase()) : undefined;
+  const kicked = owner ? isKicked(owner, token) : false;
+  const device = sessionDevices.get(token);
+  const lease = user && device ? heartbeatLease(user, device) : null;
   res.json({
     ...(user ? { tier: user.tier, wanRemainingSec: wanRemaining(user) } : {}),
+    ...(lease ? { lease } : {}),
+    ...(kicked ? { loggedOut: 'device_limit' } : {}),
     rooms: Array.from(roomCache.values()).map(({ name, numParticipants, participants, freeParticipants, hasPin, permanent }) => ({
       name,
       numParticipants,
@@ -456,6 +489,8 @@ try {
 } catch (err) {
   console.error('Failed to seed channels.txt:', err);
 }
+
+registerAuthRoutes(app, { openSession, registrationSlot });
 
 registerAdminRoutes(app, {
   roomService,

@@ -3,3 +3,5 @@
 *.log
 users.txt
 *.tmp
+accounts.json
+lease.secret

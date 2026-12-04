@@ -9,9 +9,11 @@ import {
   loadUsers,
   todayUTC,
   updateChannels,
+  planOf,
   updateUsers,
   wanUsedToday,
 } from './store';
+import { MAX_DEVICES, MONTHLY_MS, hashPin } from './accounts';
 
 const ADMIN_KEY_PATH = path.resolve(__dirname, '..', 'admin.key');
 const getAdminKey = () =>
@@ -32,9 +34,10 @@ body{background:#000;color:#fff;max-width:900px;margin:auto;padding:20px}
 input{background:#18181b;border:1px solid #3f3f46;color:#fff;padding:8px;border-radius:8px;width:100%}
 button{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:8px 14px;font-weight:600;cursor:pointer}
 .del{background:#dc2626;padding:4px 10px;font-size:12px}
-.tier{padding:4px 10px;font-size:12px;min-width:76px}
+.tier{padding:4px 10px;font-size:12px;min-width:104px}
 .free{background:#3f3f46}
 .pro{background:#16a34a}
+.monthly{background:#0d9488}
 .quota{background:#b45309;padding:4px 10px;font-size:12px}
 button:disabled{opacity:.5;cursor:wait}
 .acts{display:flex;gap:6px;flex-shrink:0}
@@ -129,15 +132,20 @@ button:disabled{opacity:.5;cursor:wait}
     var isFree = u.tier === 'free';
     var used = Math.floor(u.wanUsedSec / 60);
     var name = esc(u.username);
+    var labels = { FREE: 'T1 FREE', MONTHLY: 'T2 MONTHLY', LIFETIME: 'T2 LIFETIME' };
+    // A users.txt account without a PX record has no monthly plan.
+    var next = { FREE: u.accountId ? 'MONTHLY' : 'LIFETIME', MONTHLY: 'LIFETIME', LIFETIME: 'FREE' };
+    var cls = { FREE: 'free', MONTHLY: 'monthly', LIFETIME: 'pro' };
     return '<div class="item" data-user="' + name + '"><div><b>' + name + '</b> ' +
       (u.online ? '[ONLINE] ' : '') +
       '<span class="meta">' +
+      (u.accountId ? esc(u.accountId) + ' · ' + u.devices + '/' + u.maxDevices + ' devices · ' : '') +
       (isFree
         ? 'WAN ' + used + 'm / ' + freeWanMinutes + 'm (' + Math.max(0, freeWanMinutes - used) + 'm left)'
         : 'WAN unlimited' + (used ? ' (' + used + 'm used today)' : '')) +
       '</span></div><div class="acts">' +
-      '<button class="tier ' + (isFree ? 'free' : 'pro') + '" title="Switch to ' + (isFree ? 'T2 PRO' : 'T1 FREE') +
-      '" data-action="tier" data-name="' + name + '">' + (isFree ? 'T1 FREE' : 'T2 PRO') + '</button>' +
+      '<button class="tier ' + cls[u.planType] + '" title="Switch to ' + labels[next[u.planType]] +
+      '" data-action="tier" data-name="' + name + '">' + labels[u.planType] + '</button>' +
       '<button class="quota" title="Set WAN use for today back to 0 (' + freeWanMinutes + ' minutes left)" ' +
       'data-action="quota" data-name="' + name + '">Reset ' + freeWanMinutes + 'm</button>' +
       '<button class="del" data-action="deluser" data-name="' + name + '">Remove</button></div></div>';
@@ -281,6 +289,10 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
       username: u.username,
       online: online.has(key),
       tier: u.tier,
+      planType: planOf(u),
+      accountId: u.account?.accountId ?? '',
+      devices: u.account?.boundDevices.length ?? 0,
+      maxDevices: MAX_DEVICES[planOf(u)],
       wanUsedSec: Math.min(FREE_WAN_SEC, wanUsedToday(u) + (u.tier === 'free' ? deps.wanPendingSec(key) : 0)),
     };
   };
@@ -304,9 +316,15 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
     if (!u || !p || /^#|:/.test(u) || /[\x00-\x1f\x7f]/.test(u + p)) return res.status(400).json({ error: 'Invalid user/pass' });
     updateUsers((users) => {
       const old = users.get(u.toLowerCase());
+      // A PX account has no password: saving one resets its PIN.
+      if (old?.account && !old.password) {
+        old.account.pinHash = hashPin(p);
+        return;
+      }
       users.set(u.toLowerCase(), {
         username: u,
         password: p,
+        account: old?.account,
         tier: old?.tier ?? 'pro',
         wanUsedSec: old?.wanUsedSec ?? 0,
         wanResetDate: old?.wanResetDate ?? todayUTC(),
@@ -315,13 +333,22 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
     res.json({ ok: true });
   });
 
-  /** T1 FREE <-> T2 PRO. Takes effect on the user's next request: every check reads users.txt. */
+  /** T1 FREE -> T2 MONTHLY (35 days) -> T2 LIFETIME -> T1 FREE. Takes effect on the user's next request: every check reads users.txt. */
   app.post('/admin/api/users/:u/tier', auth, (req, res) => {
     let updated: UserRecord | null = null;
     updateUsers((users) => {
       const user = users.get(String(req.params.u ?? '').toLowerCase());
       if (!user) return;
-      user.tier = user.tier === 'free' ? 'pro' : 'free';
+      const plan = planOf(user);
+      const next = plan === 'FREE' ? 'MONTHLY' : plan === 'MONTHLY' ? 'LIFETIME' : 'FREE';
+      user.tier = next === 'FREE' ? 'free' : 'pro';
+      // A users.txt account that never signed in through /auth has no record to hold a monthly plan.
+      if (!user.account) {
+        user.tier = plan === 'FREE' ? 'pro' : 'free';
+        return void (updated = { ...user });
+      }
+      user.account.planType = next;
+      user.account.tierExpiresAt = next === 'MONTHLY' ? Date.now() + MONTHLY_MS : 0;
       updated = { ...user };
     });
     const u = updated as UserRecord | null;
