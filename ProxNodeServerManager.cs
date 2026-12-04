@@ -190,7 +190,10 @@ namespace ProxNodeServerManager
         const string FallbackDir = @"C:\ProxNode\Server";
         const string LiveKitExe = @"C:\livekit\livekit-server.exe";
         const string LiveKitArgs = "--dev --bind 0.0.0.0";
-        static readonly string[] FreeChannels = { "Alpha", "Bravo" };
+        const string LocalUrl = "http://127.0.0.1:3001";
+        const string PublicAdminUrl = "https://proxnode.co.nz/admin";
+        // The server's own fallback when it has no admin.key (src/admin.ts).
+        const string DefaultAdminKey = "proxnode-admin-2026";
         static readonly Color Back = Color.FromArgb(15, 15, 18);
         static readonly Color Panel1 = Color.FromArgb(28, 28, 33);
         static readonly Color Blue = Color.FromArgb(37, 99, 235);
@@ -202,15 +205,16 @@ namespace ProxNodeServerManager
         readonly string serverDir;
         readonly Service liveKit, server;
         Label lblLk, lblSrv, lblRooms;
-        ListView lvRooms, lvUsers, lvChannels;
+        ListView lvRooms, lvUsers, lvVouchers;
         TextBox txtUser, txtPass, txtChan, txtPin;
+        ComboBox cmbPlan;
+        NumericUpDown numCodes;
         RichTextBox logs;
         CheckBox chkVerbose;
         readonly System.Windows.Forms.Timer roomTimer = new System.Windows.Forms.Timer();
-        bool fetching;
-
-        string UsersFile { get { return Path.Combine(serverDir, "users.txt"); } }
-        string ChannelsFile { get { return Path.Combine(serverDir, "channels.txt"); } }
+        bool fetching, filling;
+        int edits; // a state fetched before the latest edit is stale and gets dropped
+        int freeMinutes = 30;
 
         static string ResolveServerDir()
         {
@@ -224,13 +228,11 @@ namespace ProxNodeServerManager
             liveKit = NewService("LIVEKIT", 7880, DescribeLiveKit);
             server = NewService("SERVER", 3001, DescribeServer);
             BuildUi();
-            LoadUsers();
-            LoadChannels();
             SetBadge(lblLk, liveKit);
             SetBadge(lblSrv, server);
 
             roomTimer.Interval = 3000;
-            roomTimer.Tick += delegate { RefreshRooms(); };
+            roomTimer.Tick += delegate { RefreshState(); };
             roomTimer.Start();
             Shown += delegate
             {
@@ -274,9 +276,7 @@ namespace ProxNodeServerManager
                 AppendLog("SERVER", "ERROR: no package.json in " + serverDir);
                 return null;
             }
-            string tsNode = Path.Combine(serverDir, @"node_modules\.bin\ts-node.cmd");
-            string command = File.Exists(tsNode) ? @"node_modules\.bin\ts-node.cmd src\index.ts" : "npm.cmd start";
-            ProcessStartInfo info = new ProcessStartInfo("cmd.exe", "/d /c " + command);
+            ProcessStartInfo info = new ProcessStartInfo("cmd.exe", "/d /c npm.cmd start");
             info.WorkingDirectory = serverDir;
             return info;
         }
@@ -338,6 +338,7 @@ namespace ProxNodeServerManager
             lv.FullRowSelect = true;
             lv.HideSelection = false;
             lv.MultiSelect = false;
+            typeof(Control).GetProperty("DoubleBuffered", BindingFlags.NonPublic | BindingFlags.Instance).SetValue(lv, true, null);
             lv.BackColor = Panel1;
             lv.ForeColor = Color.White;
             lv.BorderStyle = BorderStyle.None;
@@ -384,7 +385,7 @@ namespace ProxNodeServerManager
             Font = new Font("Segoe UI", 9F);
             BackColor = Back;
             ForeColor = Color.White;
-            ClientSize = new Size(940, 720);
+            ClientSize = new Size(1040, 760);
             MinimumSize = new Size(760, 560);
             StartPosition = FormStartPosition.CenterScreen;
             try { Icon = SystemIcons.Application; } catch (Exception) { }
@@ -393,7 +394,8 @@ namespace ProxNodeServerManager
                 MakeButton("Start All", Green, delegate { liveKit.Start(); server.Start(); }),
                 MakeButton("Stop All", Red, delegate { server.Stop(); liveKit.Stop(); }),
                 MakeButton("Restart All", Amber, delegate { server.Stop(); liveKit.Restart(); server.Start(); }),
-                MakeButton("Open Web Admin", Blue, delegate { OpenUrl("http://localhost:3001/admin"); }),
+                MakeButton("Open Web Admin", Blue, delegate { OpenUrl(LocalUrl + "/admin"); }),
+                MakeButton("proxnode.co.nz Admin", Gray, delegate { OpenUrl(PublicAdminUrl); }),
                 MakeLabel("Server IP: " + LanIps()));
 
             Control lkRow = ServiceRow("LiveKit SFU (:7880)", liveKit, out lblLk);
@@ -402,43 +404,67 @@ namespace ProxNodeServerManager
             // Dashboard
             lvRooms = MakeList("Channel Name", "Type", "PIN", "Users", "Connected Participants");
             lblRooms = MakeLabel("Waiting for server...");
-            TabPage dashboard = MakeTab("Dashboard & Room Overview", lvRooms,
-                lkRow, srvRow, Row(MakeButton("Refresh", Gray, RefreshRooms), lblRooms));
+            txtChan = MakeText();
+            txtPin = MakeText();
+            lvRooms.SelectedIndexChanged += delegate
+            {
+                if (filling || lvRooms.SelectedItems.Count == 0) return;
+                txtChan.Text = lvRooms.SelectedItems[0].Text;
+                txtPin.Text = "";
+            };
+            TabPage dashboard = MakeTab("Dashboard & Channels", lvRooms,
+                lkRow, srvRow,
+                Row(MakeLabel("Channel:"), txtChan, MakeLabel("PIN (blank = open):"), txtPin,
+                    MakeButton("Add / Update", Blue, SaveChannel),
+                    MakeButton("Delete Channel", Red, DeleteChannel),
+                    MakeButton("Reset Room", Amber, CloseRoom)),
+                Row(MakeButton("Refresh", Gray, RefreshState), lblRooms));
 
             // Users
-            lvUsers = MakeList("Username", "Password", "Tier");
+            lvUsers = MakeList("Account ID", "Username", "Callsign", "Plan", "Devices", "Expires", "WAN Today", "Online");
+            int[] widths = { 90, 130, 130, 90, 60, 85, 160, 55 };
+            for (int i = 0; i < widths.Length; i++) lvUsers.Columns[i].Width = widths[i];
             txtUser = MakeText();
             txtPass = MakeText();
             lvUsers.SelectedIndexChanged += delegate
             {
-                if (lvUsers.SelectedItems.Count == 0) return;
-                txtUser.Text = lvUsers.SelectedItems[0].Text;
-                txtPass.Text = (string)lvUsers.SelectedItems[0].Tag;
+                if (filling || lvUsers.SelectedItems.Count == 0) return;
+                txtUser.Text = (string)lvUsers.SelectedItems[0].Tag;
+                txtPass.Text = "";
             };
-            TabPage users = MakeTab("Users & Passwords", lvUsers, Row(
-                MakeLabel("Username:"), txtUser, MakeLabel("Password:"), txtPass,
-                MakeButton("Add / Update", Blue, SaveUser),
-                MakeButton("Remove Selected", Red, DeleteUser)));
+            TabPage users = MakeTab("Users & Accounts", lvUsers,
+                Row(MakeLabel("Username:"), txtUser, MakeLabel("Password / new PIN:"), txtPass,
+                    MakeButton("Add / Update", Blue, SaveUser)),
+                Row(MakeLabel("Selected:"),
+                    MakeButton("T1 FREE", Gray, delegate { SetTier("FREE"); }),
+                    MakeButton("T2 PRO", Green, delegate { SetTier("MONTHLY"); }),
+                    MakeButton("T2 LIFETIME", Green, delegate { SetTier("LIFETIME"); }),
+                    MakeButton("Reset Quota", Amber, delegate { UserAction("POST", "/wan-reset", null); }),
+                    MakeButton("+30 Days", Blue, delegate { UserAction("POST", "/extend", null); }),
+                    MakeButton("Clear Devices", Gray, delegate { UserAction("POST", "/clear-devices", "Sign out every device of {0}?"); }),
+                    MakeButton("Remove", Red, delegate { UserAction("DELETE", "", "Remove {0}?"); })));
 
-            // Channels
-            lvChannels = MakeList("Channel Name", "PIN Protection");
-            txtChan = MakeText();
-            txtPin = MakeText();
-            lvChannels.SelectedIndexChanged += delegate
-            {
-                if (lvChannels.SelectedItems.Count == 0) return;
-                txtChan.Text = lvChannels.SelectedItems[0].Text;
-                txtPin.Text = (string)lvChannels.SelectedItems[0].Tag;
-            };
-            TabPage channels = MakeTab("Always-Active Channels", lvChannels, Row(
-                MakeLabel("Channel Name:"), txtChan, MakeLabel("PIN (optional):"), txtPin,
-                MakeButton("Add / Update", Blue, SaveChannel),
-                MakeButton("Remove Selected", Red, DeleteChannel)));
+            // Vouchers
+            lvVouchers = MakeList("Unused Code", "Plan", "Created");
+            lvVouchers.Columns[0].Width = 220;
+            cmbPlan = new ComboBox();
+            cmbPlan.DropDownStyle = ComboBoxStyle.DropDownList;
+            cmbPlan.Items.AddRange(new object[] { "T2 PRO", "T2 LIFETIME" });
+            cmbPlan.SelectedIndex = 0;
+            cmbPlan.Margin = new Padding(3, 6, 10, 3);
+            numCodes = new NumericUpDown();
+            numCodes.Minimum = 1;
+            numCodes.Maximum = 50;
+            numCodes.Width = 60;
+            numCodes.Margin = new Padding(3, 7, 10, 3);
+            TabPage vouchers = MakeTab("Vouchers", lvVouchers,
+                Row(MakeLabel("Plan:"), cmbPlan, MakeLabel("Count:"), numCodes,
+                    MakeButton("Generate", Blue, Generate),
+                    MakeButton("Copy Selected", Gray, CopyCode)));
 
             TabControl tabs = new TabControl();
             tabs.Dock = DockStyle.Fill;
-            tabs.TabPages.AddRange(new TabPage[] { dashboard, users, channels });
-            tabs.SelectedIndexChanged += delegate { LoadUsers(); LoadChannels(); };
+            tabs.TabPages.AddRange(new TabPage[] { dashboard, users, vouchers });
 
             logs = new RichTextBox();
             logs.Dock = DockStyle.Fill;
@@ -456,8 +482,8 @@ namespace ProxNodeServerManager
             SplitContainer split = new SplitContainer();
             split.Dock = DockStyle.Fill;
             split.Orientation = Orientation.Horizontal;
-            split.Size = new Size(940, 670);
-            split.SplitterDistance = 360;
+            split.Size = new Size(1040, 710);
+            split.SplitterDistance = 450;
             split.Panel1.Controls.Add(tabs);
             split.Panel2.Controls.Add(logs);
             split.Panel2.Controls.Add(Row(MakeLabel("Activity Log"), chkVerbose,
@@ -524,215 +550,276 @@ namespace ProxNodeServerManager
             logs.ScrollToCaret();
         }
 
-        // ---------- Rooms ----------
+        // ---------- /admin API: the server is the only reader and writer of its data ----------
 
-        void RefreshRooms()
+        string AdminKey()
         {
-            if (fetching) return;
-            if (!server.Running)
+            try
             {
-                lvRooms.Items.Clear();
-                lblRooms.Text = "Waiting for server...";
-                return;
+                string file = Path.Combine(serverDir, "admin.key");
+                string key = File.Exists(file) ? File.ReadAllText(file).Trim() : "";
+                if (key.Length > 0) return key;
             }
-            fetching = true;
+            catch (Exception ex) { AppendLog("SYSTEM", "ERROR: could not read admin.key: " + ex.Message); }
+            return DefaultAdminKey;
+        }
+
+        static Dictionary<string, object> Parse(string json)
+        {
+            return new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
+        }
+
+        static string ErrorText(Exception error)
+        {
+            WebException web = error as WebException;
+            if (web != null && web.Response != null)
+            {
+                try
+                {
+                    using (StreamReader reader = new StreamReader(web.Response.GetResponseStream()))
+                        return Convert.ToString(Parse(reader.ReadToEnd())["error"]);
+                }
+                catch (Exception) { }
+            }
+            return error.Message;
+        }
+
+        void Api(string method, string path, object body, Action<Dictionary<string, object>> done, Action<string> failed)
+        {
             WebClient web = new WebClient();
             web.Proxy = null;
             web.Encoding = Encoding.UTF8;
-            web.Headers[HttpRequestHeader.CacheControl] = "no-cache";
-            web.DownloadStringCompleted += delegate(object s, DownloadStringCompletedEventArgs e)
+            web.Headers["x-admin-key"] = AdminKey();
+            Action<Exception, Func<string>> finish = delegate(Exception error, Func<string> result)
             {
-                fetching = false;
                 web.Dispose();
                 if (IsDisposed) return;
                 try
                 {
-                    if (e.Error != null) throw e.Error;
-                    ShowRooms(e.Result);
+                    if (error != null) failed(ErrorText(error));
+                    else done(Parse(result()));
                 }
-                catch (Exception ex) { lblRooms.Text = "Waiting for server (" + ex.Message + ")"; }
+                catch (Exception ex) { failed(ex.Message); }
             };
-            web.DownloadStringAsync(new Uri("http://127.0.0.1:3001/rooms"));
+            Uri uri = new Uri(LocalUrl + path);
+            if (method == "GET")
+            {
+                web.DownloadStringCompleted += delegate(object s, DownloadStringCompletedEventArgs e) { finish(e.Error, delegate { return e.Result; }); };
+                web.DownloadStringAsync(uri);
+            }
+            else
+            {
+                web.Headers[HttpRequestHeader.ContentType] = "application/json";
+                web.UploadStringCompleted += delegate(object s, UploadStringCompletedEventArgs e) { finish(e.Error, delegate { return e.Result; }); };
+                web.UploadStringAsync(uri, method, body == null ? "" : new JavaScriptSerializer().Serialize(body));
+            }
         }
 
-        void ShowRooms(string json)
+        // Also works for a server this window did not start.
+        void RefreshState()
         {
-            Dictionary<string, object> root = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
-            ArrayList rooms = (ArrayList)root["rooms"];
-            lvRooms.BeginUpdate();
-            lvRooms.Items.Clear();
-            foreach (Dictionary<string, object> r in rooms)
+            if (fetching) return;
+            fetching = true;
+            int asOf = edits;
+            Api("GET", "/admin/api/state", null,
+                delegate(Dictionary<string, object> state)
+                {
+                    fetching = false;
+                    if (asOf != edits) { RefreshState(); return; }
+                    ShowState(state);
+                },
+                delegate(string error)
+                {
+                    fetching = false;
+                    lvRooms.Items.Clear();
+                    lvUsers.Items.Clear();
+                    lvVouchers.Items.Clear();
+                    lblRooms.Text = "Waiting for server (" + error + ")";
+                });
+        }
+
+        void Edit(string method, string path, object body, string what, Action<Dictionary<string, object>> done)
+        {
+            edits++;
+            Api(method, path, body,
+                delegate(Dictionary<string, object> reply)
+                {
+                    edits++;
+                    AppendLog("SYSTEM", what);
+                    if (done != null) done(reply);
+                    RefreshState();
+                },
+                delegate(string error)
+                {
+                    AppendLog("SYSTEM", "ERROR: " + what + " failed: " + error);
+                    Warn(what + " failed: " + error);
+                });
+        }
+
+        static string PlanLabel(object plan)
+        {
+            string p = Convert.ToString(plan);
+            return p == "FREE" ? "T1 FREE" : p == "MONTHLY" ? "T2 PRO" : "T2 LIFETIME";
+        }
+
+        static string Date(object ms)
+        {
+            long value = Convert.ToInt64(ms);
+            return value <= 0 ? "" : new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(value).ToLocalTime().ToString("yyyy-MM-dd");
+        }
+
+        static IEnumerable<Dictionary<string, object>> Records(Dictionary<string, object> state, string name)
+        {
+            return ((ArrayList)state[name]).Cast<Dictionary<string, object>>();
+        }
+
+        /// <summary>Replaces the rows only when something changed, keeping the selection and scroll position.</summary>
+        void Fill(ListView list, List<ListViewItem> items)
+        {
+            Func<ListViewItem, string> text = i => string.Join("\t", i.SubItems.Cast<ListViewItem.ListViewSubItem>().Select(c => c.Text).ToArray());
+            if (list.Items.Cast<ListViewItem>().Select(text).SequenceEqual(items.Select(text))) return;
+            string selected = list.SelectedItems.Count > 0 ? list.SelectedItems[0].Name : null;
+            int top = list.IsHandleCreated && list.TopItem != null ? list.TopItem.Index : 0;
+            filling = true;
+            list.BeginUpdate();
+            list.Items.Clear();
+            list.Items.AddRange(items.ToArray());
+            foreach (ListViewItem item in items) item.Selected = item.Name == selected;
+            list.EndUpdate();
+            if (top > 0 && items.Count > 0 && list.IsHandleCreated) list.TopItem = items[Math.Min(top, items.Count - 1)];
+            filling = false;
+        }
+
+        static ListViewItem MakeItem(string key, params string[] cells)
+        {
+            ListViewItem item = new ListViewItem(cells);
+            item.Name = key;
+            item.Tag = key;
+            return item;
+        }
+
+        void ShowState(Dictionary<string, object> state)
+        {
+            freeMinutes = Convert.ToInt32(state["freeWanMinutes"]);
+
+            List<ListViewItem> rooms = Records(state, "rooms").Select(r =>
             {
                 string people = string.Join(", ", ((ArrayList)r["participants"]).Cast<object>().Select(o => Convert.ToString(o)).ToArray());
-                ListViewItem item = new ListViewItem(Convert.ToString(r["name"]));
-                item.SubItems.Add(Convert.ToBoolean(r["permanent"]) ? "Always-Active" : "Temporary");
-                item.SubItems.Add(Convert.ToBoolean(r["hasPin"]) ? "PIN" : "Open");
-                item.SubItems.Add(Convert.ToString(r["numParticipants"]));
-                item.SubItems.Add(people.Length > 0 ? people : "(empty)");
-                lvRooms.Items.Add(item);
-            }
-            lvRooms.EndUpdate();
-            lblRooms.Text = "Updated " + DateTime.Now.ToString("HH:mm:ss") + " (" + rooms.Count + " channels)";
-        }
+                string name = Convert.ToString(r["name"]);
+                return MakeItem(name, name,
+                    Convert.ToBoolean(r["permanent"]) ? "Always-Active" : "Temporary",
+                    Convert.ToBoolean(r["hasPin"]) ? "PIN" : "Open",
+                    Convert.ToString(r["numParticipants"]),
+                    people.Length > 0 ? people : "(empty)");
+            }).ToList();
+            Fill(lvRooms, rooms);
 
-        // ---------- users.txt / channels.txt ----------
-
-        static List<string> ReadLines(string file)
-        {
-            if (!File.Exists(file)) return new List<string>();
-            return File.ReadAllLines(file).Select(l => l.Trim()).Where(l => l.Length > 0).ToList();
-        }
-
-        // Same replace-by-rename as the server, so it never reads a half-written file. No BOM.
-        static void WriteLines(string file, List<string> lines)
-        {
-            string tmp = file + ".manager.tmp";
-            File.WriteAllText(tmp, string.Join("\n", lines.ToArray()) + "\n", new UTF8Encoding(false));
-            if (File.Exists(file)) File.Replace(tmp, file, null);
-            else File.Move(tmp, file);
-        }
-
-        static bool IsKey(string line, string name)
-        {
-            return !line.StartsWith("#") && line.Split(':')[0].Trim().Equals(name, StringComparison.OrdinalIgnoreCase);
-        }
-
-        // users.txt: user:pass[:tier[:usedSec:date]]
-        static readonly Regex UserRest = new Regex(@"^(.+?):(free|pro)(?::(\d+):(\d{4}-\d{2}-\d{2})?)?$", RegexOptions.IgnoreCase);
-
-        bool TryFile(string what, Action action)
-        {
-            try { action(); return true; }
-            catch (Exception ex)
+            Fill(lvUsers, Records(state, "users").Select(u =>
             {
-                AppendLog("SYSTEM", "ERROR: " + what + ": " + ex.Message);
-                return false;
-            }
+                string name = Convert.ToString(u["username"]);
+                string id = Convert.ToString(u["accountId"]);
+                string plan = Convert.ToString(u["planType"]);
+                int used = (int)(Convert.ToDouble(u["wanUsedSec"]) / 60);
+                string quota = Convert.ToString(u["tier"]) == "free"
+                    ? used + "m of " + freeMinutes + "m (" + Math.Max(0, freeMinutes - used) + "m left)"
+                    : "Unlimited" + (used > 0 ? " (" + used + "m used)" : "");
+                return MakeItem(name,
+                    id.Length > 0 ? id : "-",
+                    name,
+                    u.ContainsKey("callsign") ? Convert.ToString(u["callsign"]) : "",
+                    PlanLabel(plan),
+                    id.Length > 0 ? u["devices"] + "/" + u["maxDevices"] : "-",
+                    plan == "MONTHLY" ? Date(u["tierExpiresAt"]) : plan == "LIFETIME" ? "Never" : "-",
+                    quota,
+                    Convert.ToBoolean(u["online"]) ? "Yes" : "");
+            }).ToList());
+
+            Fill(lvVouchers, Records(state, "vouchers").Select(v =>
+                MakeItem(Convert.ToString(v["code"]), Convert.ToString(v["code"]), PlanLabel(v["plan"]), Date(v["createdAt"]))).ToList());
+
+            lblRooms.Text = "Updated " + DateTime.Now.ToString("HH:mm:ss") + "  |  " + rooms.Count + " channels  |  " +
+                state["activeSessions"] + " sessions  |  uptime " + Convert.ToInt64(state["uptimeSeconds"]) / 60 + "m";
         }
 
-        void LoadUsers()
+        static string Esc(string segment) { return Uri.EscapeDataString(segment); }
+
+        string SelectedUser()
         {
-            TryFile("read users.txt", delegate
-            {
-                lvUsers.Items.Clear();
-                foreach (string line in ReadLines(UsersFile))
-                {
-                    int sep = line.IndexOf(':');
-                    if (line.StartsWith("#") || sep <= 0) continue;
-                    string rest = line.Substring(sep + 1).Trim();
-                    Match m = UserRest.Match(rest);
-                    string password = m.Success ? m.Groups[1].Value : rest;
-                    ListViewItem item = new ListViewItem(line.Substring(0, sep).Trim());
-                    item.SubItems.Add(password);
-                    item.SubItems.Add(m.Success ? m.Groups[2].Value.ToLowerInvariant() : "pro");
-                    item.Tag = password;
-                    lvUsers.Items.Add(item);
-                }
-            });
+            if (lvUsers.SelectedItems.Count > 0) return (string)lvUsers.SelectedItems[0].Tag;
+            Warn("Select a user in the list first.");
+            return null;
+        }
+
+        void UserAction(string method, string action, string confirm)
+        {
+            string name = SelectedUser();
+            if (name == null || (confirm != null && !Confirm(string.Format(confirm, name)))) return;
+            string what = action.Length == 0 ? "Remove " + name : action.Substring(1) + " for " + name;
+            Edit(method, "/admin/api/users/" + Esc(name) + action, null, what, null);
+        }
+
+        void SetTier(string plan)
+        {
+            string name = SelectedUser();
+            if (name == null) return;
+            Dictionary<string, object> body = new Dictionary<string, object>();
+            body["planType"] = plan;
+            Edit("POST", "/admin/api/users/" + Esc(name) + "/tier", body, "Set " + name + " to " + PlanLabel(plan), null);
         }
 
         void SaveUser()
         {
-            string name = txtUser.Text.Trim(), pass = txtPass.Text.Trim();
-            if (name.Length == 0 || pass.Length == 0 || name.Contains(":") || name.StartsWith("#") || pass.Contains(":"))
-            {
-                Warn("Enter a username and a password without ':' (the username cannot start with '#').");
-                return;
-            }
-            if (!TryFile("save users.txt", delegate
-            {
-                List<string> lines = ReadLines(UsersFile);
-                int i = lines.FindIndex(l => IsKey(l, name));
-                if (i < 0) lines.Add(name + ":" + pass);
-                else
-                {
-                    // Keep the tier and today's quota; only the password changes.
-                    Match m = UserRest.Match(lines[i].Substring(lines[i].IndexOf(':') + 1).Trim());
-                    string tail = m.Success ? lines[i].Substring(lines[i].IndexOf(':') + 1).Trim().Substring(m.Groups[1].Length) : "";
-                    lines[i] = lines[i].Split(':')[0].Trim() + ":" + pass + tail;
-                }
-                WriteLines(UsersFile, lines);
-            })) return;
-            AppendLog("SYSTEM", "Saved user account: " + name);
-            LoadUsers();
-        }
-
-        void DeleteUser()
-        {
-            if (lvUsers.SelectedItems.Count == 0) return;
-            string name = lvUsers.SelectedItems[0].Text;
-            if (!Confirm("Remove user '" + name + "'?")) return;
-            if (!TryFile("save users.txt", delegate
-            {
-                List<string> lines = ReadLines(UsersFile);
-                lines.RemoveAll(l => IsKey(l, name));
-                WriteLines(UsersFile, lines);
-            })) return;
-            AppendLog("SYSTEM", "Removed user account: " + name);
-            LoadUsers();
-        }
-
-        // channels.txt: name[:pin[:owner]]
-        void LoadChannels()
-        {
-            TryFile("read channels.txt", delegate
-            {
-                lvChannels.Items.Clear();
-                foreach (string line in ReadLines(ChannelsFile))
-                {
-                    if (line.StartsWith("#")) continue;
-                    string[] f = line.Split(':');
-                    string pin = f.Length > 1 ? f[1].Trim() : "";
-                    ListViewItem item = new ListViewItem(f[0].Trim());
-                    item.SubItems.Add(pin.Length > 0 ? pin : "None (Open)");
-                    item.Tag = pin;
-                    lvChannels.Items.Add(item);
-                }
-            });
-        }
-
-        static bool IsFreeChannel(string name)
-        {
-            return FreeChannels.Any(c => c.Equals(name, StringComparison.OrdinalIgnoreCase));
+            Dictionary<string, object> body = new Dictionary<string, object>();
+            body["username"] = txtUser.Text.Trim();
+            body["password"] = txtPass.Text.Trim();
+            Edit("POST", "/admin/api/users", body, "Save user " + txtUser.Text.Trim(), delegate { txtPass.Text = ""; });
         }
 
         void SaveChannel()
         {
-            string name = txtChan.Text.Trim(), pin = txtPin.Text.Trim();
-            if (name.Length == 0 || name.Length > 40 || pin.Length > 16 || name.StartsWith("#") || name.Contains(":") || pin.Contains(":"))
-            {
-                Warn("Channel name (up to 40) and PIN (up to 16) cannot contain ':', and the name cannot start with '#'.");
-                return;
-            }
-            if (IsFreeChannel(name) && pin.Length > 0) { Warn("Alpha and Bravo are always open; they cannot have a PIN."); return; }
-            if (!TryFile("save channels.txt", delegate
-            {
-                List<string> lines = ReadLines(ChannelsFile);
-                int i = lines.FindIndex(l => IsKey(l, name));
-                string[] old = i < 0 ? new string[0] : lines[i].Split(':');
-                string owner = old.Length > 2 ? old[2].Trim() : "";
-                string line = owner.Length > 0 ? name + ":" + pin + ":" + owner : pin.Length > 0 ? name + ":" + pin : name;
-                if (i < 0) lines.Add(line); else lines[i] = line;
-                WriteLines(ChannelsFile, lines);
-            })) return;
-            AppendLog("SYSTEM", "Saved always-active channel: " + name);
-            LoadChannels();
+            Dictionary<string, object> body = new Dictionary<string, object>();
+            body["name"] = txtChan.Text.Trim();
+            body["pin"] = txtPin.Text.Trim();
+            Edit("POST", "/admin/api/channels", body, "Save channel " + txtChan.Text.Trim(), null);
         }
 
         void DeleteChannel()
         {
-            if (lvChannels.SelectedItems.Count == 0) return;
-            string name = lvChannels.SelectedItems[0].Text;
-            if (IsFreeChannel(name)) { Warn("Alpha and Bravo are built in and cannot be removed."); return; }
-            if (!Confirm("Remove channel '" + name + "'?")) return;
-            if (!TryFile("save channels.txt", delegate
-            {
-                List<string> lines = ReadLines(ChannelsFile);
-                lines.RemoveAll(l => IsKey(l, name));
-                WriteLines(ChannelsFile, lines);
-            })) return;
-            AppendLog("SYSTEM", "Removed always-active channel: " + name);
-            LoadChannels();
+            string name = txtChan.Text.Trim();
+            if (name.Length == 0 || !Confirm("Delete channel '" + name + "'?")) return;
+            Edit("DELETE", "/admin/api/channels/" + Esc(name), null, "Delete channel " + name, null);
+        }
+
+        void CloseRoom()
+        {
+            string name = txtChan.Text.Trim();
+            if (name.Length == 0 || !Confirm("Disconnect everyone in '" + name + "'?")) return;
+            Edit("POST", "/admin/api/rooms/" + Esc(name) + "/close", null, "Reset room " + name, null);
+        }
+
+        void Generate()
+        {
+            Dictionary<string, object> body = new Dictionary<string, object>();
+            body["plan"] = cmbPlan.SelectedIndex == 0 ? "MONTHLY" : "LIFETIME";
+            body["count"] = (int)numCodes.Value;
+            Edit("POST", "/admin/api/vouchers", body, "Generate " + numCodes.Value + " " + cmbPlan.Text + " voucher(s)",
+                delegate(Dictionary<string, object> reply)
+                {
+                    string[] codes = ((ArrayList)reply["codes"]).Cast<object>().Select(o => Convert.ToString(o)).ToArray();
+                    CopyText(string.Join(Environment.NewLine, codes));
+                    MessageBox.Show(this, string.Join(Environment.NewLine, codes) + Environment.NewLine + Environment.NewLine + "Copied to the clipboard.", Text);
+                });
+        }
+
+        void CopyCode()
+        {
+            if (lvVouchers.SelectedItems.Count > 0) CopyText(lvVouchers.SelectedItems[0].Text);
+        }
+
+        void CopyText(string text)
+        {
+            try { Clipboard.SetText(text); }
+            catch (Exception ex) { AppendLog("SYSTEM", "ERROR: could not copy: " + ex.Message); }
         }
 
         void Warn(string message)

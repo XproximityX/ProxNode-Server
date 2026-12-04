@@ -340,6 +340,7 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
       tier: u.tier,
       planType: planOf(u),
       accountId: u.account?.accountId ?? '',
+      callsign: u.account?.callsign ?? '',
       devices: u.account?.boundDevices.length ?? 0,
       maxDevices: MAX_DEVICES[planOf(u)],
       tierExpiresAt: u.account?.tierExpiresAt ?? 0,
