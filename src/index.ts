@@ -7,7 +7,9 @@ import { AccessToken, RoomServiceClient } from 'livekit-server-sdk';
 import {
   FREE_WAN_SEC,
   UserRecord,
+  RESERVED_MESSAGE,
   addWanUsage,
+  isReservedName,
   loadPermanentChannels,
   loadUsers,
   todayUTC,
@@ -192,7 +194,7 @@ async function syncRoomsFromLiveKit() {
     if (identity.startsWith(PROXY_PREFIX)) return users.get(usernameOf(identity.slice(PROXY_PREFIX.length)))?.tier === 'pro';
     const user = users.get(usernameOf(identity));
     if (!user) return false;
-    // Alpha and Bravo also end here at 0: free accounts then stay on the BLE mesh.
+    // At 0 free accounts stay on the BLE mesh.
     return user.tier === 'pro' || (wanRemaining(user) ?? 1) > 0;
   };
 
@@ -204,6 +206,11 @@ async function syncRoomsFromLiveKit() {
     let complete = true;
     for (const r of lkRooms) {
       const key = r.name.toLowerCase();
+      // Older apps still hold tokens for Alpha and Bravo: those are local channels now.
+      if (isReservedName(key)) {
+        await roomService.deleteRoom(r.name).catch(() => {});
+        continue;
+      }
       liveKeys.add(key);
       const names: string[] = [];
       const freeNames: string[] = [];
@@ -421,6 +428,7 @@ app.post('/token', async (req, res) => {
   const key = roomName.toLowerCase();
   const isFree = user.tier === 'free';
   // This endpoint only joins. Apps from before the server browser still ask it to create.
+  if (isReservedName(roomName)) return res.status(403).json({ error: RESERVED_MESSAGE });
   if (req.body?.mode === 'create') {
     return res.status(403).json({ error: 'Create servers and sub-channels in the Servers browser. Update ProxChat.' });
   }
@@ -476,6 +484,7 @@ app.post('/proxy-token', async (req, res) => {
   const roomName = String(req.body?.roomName ?? '').trim();
   const pin = String(req.body?.pin ?? '').trim();
   if (!roomName) return res.status(400).json({ error: 'Room name is required' });
+  if (isReservedName(roomName)) return res.status(403).json({ error: RESERVED_MESSAGE });
   const key = roomName.toLowerCase();
 
   try {
@@ -605,9 +614,9 @@ app.post('/servers/:serverId/subchannels', treeRoute((req, user) => {
 }));
 
 try {
-  updateChannels(() => {}); // writes Alpha and Bravo if they are missing
+  updateChannels(() => {}); // drops the Alpha and Bravo lines of older servers
 } catch (err) {
-  console.error('Failed to seed channels.txt:', err);
+  console.error('Failed to update channels.txt:', err);
 }
 
 // Creates lease.ed25519.pem now rather than at the first sign-in. The key is read once: restart after replacing it.

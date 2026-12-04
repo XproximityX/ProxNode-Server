@@ -389,7 +389,9 @@ namespace ProxNodeServerManager
         NumericUpDown numCodes, numRetention;
         Button btnSaveRetention, btnNewServer, btnNewSub;
         TextBox txtNewName, txtOwner, txtNewPin;
-        ComboBox cmbCategory, cmbVisibility;
+        ComboBox cmbRegion, cmbCategory, cmbVisibility;
+        // Lower-case room names of the landing hub lobbies, which cannot be deleted.
+        readonly HashSet<string> hubLobbies = new HashSet<string>();
         bool retentionEdited, showingRetention;
         // Lower-case room name -> /admin path that deletes that server or sub-channel.
         readonly Dictionary<string, string> treeDeletes = new Dictionary<string, string>();
@@ -940,7 +942,7 @@ namespace ProxNodeServerManager
             return (hides > 0 ? "Hides " + Duration(hides) : "Hidden") + " / erase " + Duration(Num(sub, "erasedInMs"));
         }
 
-        /// <summary>One row per server (which is also its Main), its sub-channels under it, then any live room outside the tree.</summary>
+        /// <summary>By region: landing hubs, then user servers, each with its sub-channels under it; then live rooms outside the tree.</summary>
         List<string[]> RoomRows(Dictionary<string, object> state, out int servers)
         {
             Dictionary<string, Dictionary<string, object>> live = new Dictionary<string, Dictionary<string, object>>(StringComparer.OrdinalIgnoreCase);
@@ -949,15 +951,21 @@ namespace ProxNodeServerManager
             HashSet<string> shown = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             treeDeletes.Clear();
             treeServers.Clear();
+            hubLobbies.Clear();
             List<Dictionary<string, object>> tree = Records(state, "servers");
             servers = tree.Count;
-            foreach (Dictionary<string, object> s in tree.OrderBy(s => Str(s, "category")).ThenBy(s => Str(s, "name")))
+            string[] regions = { "AU/NZ", "US/NA", "UK", "EU", "Global" };
+            // Hubs keep the server's order: the sort is stable.
+            foreach (Dictionary<string, object> s in tree.OrderBy(s => Array.IndexOf(regions, Str(s, "region")))
+                .ThenBy(s => Flag(s, "isLandingHub") ? 0 : 1).ThenBy(s => Flag(s, "isLandingHub") ? "" : Str(s, "name")))
             {
+                bool hub = Flag(s, "isLandingHub");
                 string pin = Str(s, "pin");
                 foreach (Dictionary<string, object> sub in Records(s, "subChannels"))
                 {
                     string room = Str(sub, "roomKey");
-                    bool main = Str(sub, "name") == "Main";
+                    bool main = Str(sub, "name") == (hub ? "Lobby" : "Main");
+                    if (hub && main) hubLobbies.Add(room.ToLowerInvariant());
                     Dictionary<string, object> r;
                     live.TryGetValue(room, out r);
                     shown.Add(room);
@@ -965,13 +973,14 @@ namespace ProxNodeServerManager
                     treeDeletes[room.ToLowerInvariant()] = "/admin/api/servers/" + Esc(Str(s, "id")) +
                         (main ? "" : "/subchannels/" + Esc(Str(sub, "id")));
                     string owner = Str(s, "createdBy");
-                    rows.Add(new string[] { room, main ? Str(s, "name") + "   # Main" : "      \u2514 # " + Str(sub, "name"),
+                    string title = (hub ? "[Landing Hub] " : "[User Server] ") + Str(s, "name") + "   # " + Str(sub, "name");
+                    rows.Add(new string[] { room, Str(s, "region"), main ? title : "      \u2514 # " + Str(sub, "name"),
                         Str(s, "category"), Str(s, "visibility") == "unlisted" ? "Unlisted" : "Public",
                         pin.Length > 0 ? pin : "Open", owner.Length > 0 ? owner : "-", Str(sub, "activeCount"), PruneText(sub), People(r) });
                 }
             }
             foreach (Dictionary<string, object> r in live.Values.Where(r => !shown.Contains(Str(r, "name"))))
-                rows.Add(new string[] { Str(r, "name"), Str(r, "name"), "-", Flag(r, "permanent") ? "Permanent" : "Temporary",
+                rows.Add(new string[] { Str(r, "name"), "-", Str(r, "name"), "-", Flag(r, "permanent") ? "Permanent" : "Temporary",
                     Flag(r, "hasPin") ? "PIN" : "Open", "-", Str(r, "numParticipants"), "-", People(r) });
             return rows;
         }
@@ -1032,6 +1041,7 @@ namespace ProxNodeServerManager
             txtCodes.Text = "";
             treeDeletes.Clear();
             treeServers.Clear();
+            hubLobbies.Clear();
             retentionEdited = false;
             SelectUser(null);
         }
@@ -1102,7 +1112,7 @@ namespace ProxNodeServerManager
             btnSaveUser.Enabled = btnGenerate.Enabled = btnSaveChannel.Enabled = btnSaveRetention.Enabled = ready;
             string channel = txtChan.Text.Trim();
             btnCloseRoom.Enabled = ready && channel.Length > 0;
-            btnDeleteChannel.Enabled = ready && channel.Length > 0 && !Regex.IsMatch(channel, "^(alpha|bravo)$", RegexOptions.IgnoreCase);
+            btnDeleteChannel.Enabled = ready && channel.Length > 0 && !hubLobbies.Contains(channel.ToLowerInvariant());
             btnUnrevoke.Enabled = ready && SelectedKey(gridRevoked) != null;
             btnNewServer.Enabled = ready;
             btnNewSub.Enabled = ready && treeServers.ContainsKey(channel.ToLowerInvariant());
@@ -1191,6 +1201,7 @@ namespace ProxNodeServerManager
             if (name.Length == 0) { Warn("Enter a name for the new server."); return; }
             Dictionary<string, object> body = new Dictionary<string, object>();
             body["name"] = name;
+            body["region"] = cmbRegion.Text;
             body["category"] = cmbCategory.Text;
             body["visibility"] = cmbVisibility.Text.ToLowerInvariant();
             body["pin"] = txtNewPin.Text.Trim();
@@ -1624,7 +1635,7 @@ namespace ProxNodeServerManager
 
         Control ChannelsTab()
         {
-            gridRooms = MakeGrid("Server / Sub-Channel:140", "Category:90", "Visibility:60", "PIN:40", "Owner:65", "Users:40", "24h Hide / 72h Erase:140", "Active Users:120");
+            gridRooms = MakeGrid("Region:45", "Landing Hub / User Server:170", "Category:90", "Visibility:60", "PIN:40", "Owner:65", "Users:40", "24h Hide / 72h Erase:140", "Active Users:120");
             numRetention = new NumericUpDown();
             numRetention.Minimum = 1;
             numRetention.Maximum = 720;
@@ -1644,8 +1655,8 @@ namespace ProxNodeServerManager
             txtOwner = Theme.TextBox(100);
             txtNewPin = Theme.TextBox(60);
             txtNewPin.MaxLength = 4;
-            cmbCategory = Choice(160, "Industrial & Trades", "Off-Grid & Prep", "Outdoor & Marine", "General");
-            cmbCategory.SelectedIndex = 3;
+            cmbRegion = Choice(80, "AU/NZ", "US/NA", "UK", "EU", "Global");
+            cmbCategory = Choice(160, "Public", "Industry & Trades", "Outdoor & Marine", "Off-Grid & Lifestyle");
             cmbVisibility = Choice(90, "Public", "Unlisted");
             btnNewServer = Theme.Button("Create Server", Theme.Green, NewServer);
             btnNewSub = Theme.Button("Add Sub to Selected", Theme.Blue, NewSubChannel);
@@ -1663,7 +1674,8 @@ namespace ProxNodeServerManager
             Panel rooms = Theme.Card(gridRooms,
                 Theme.Row(Theme.Label("Channel", Theme.Muted), txtChan, Theme.Label("PIN (blank = open)", Theme.Muted), txtPin,
                     btnSaveChannel, btnDeleteChannel, btnCloseRoom),
-                Theme.Row(Theme.Label("New name", Theme.Muted), txtNewName, btnNewSub, Theme.Label("Category", Theme.Muted), cmbCategory,
+                Theme.Row(Theme.Label("New name", Theme.Muted), txtNewName, btnNewSub, Theme.Label("Region", Theme.Muted), cmbRegion,
+                    Theme.Label("Category", Theme.Muted), cmbCategory,
                     cmbVisibility, Theme.Label("PIN", Theme.Muted), txtNewPin, Theme.Label("Owner (optional)", Theme.Muted), txtOwner, btnNewServer),
                 Theme.Row(Theme.Label("Empty Channel Retention (Hours)", Theme.Muted), numRetention, btnSaveRetention, lblRooms));
 

@@ -35,9 +35,12 @@ export const CHANNELS_PATH = path.resolve(__dirname, '..', 'channels.txt');
 
 /** Free-tier WAN allowance per UTC day. */
 export const FREE_WAN_SEC = 1800;
-/** Permanent, PIN-free and the only channels a free account may use. */
-export const FREE_CHANNELS = ['Alpha', 'Bravo'];
-export const isFreeChannel = (name: string) => FREE_CHANNELS.some((c) => c.toLowerCase() === name.toLowerCase());
+/** Local-only BLE mesh channels: never a cloud server, sub-channel or LiveKit room. */
+export const LOCAL_CHANNELS = ['Alpha', 'Bravo'];
+export const RESERVED_MESSAGE = 'Alpha and Bravo are local Bluetooth channels only: choose another name.';
+/** Also true for a room name with Alpha or Bravo as one of its parts ("x / Alpha", "Bravo · y"). */
+export const isReservedName = (name: string) =>
+  name.split(/ \/ | · /).some((part) => LOCAL_CHANNELS.some((c) => c.toLowerCase() === part.trim().toLowerCase()));
 
 export const todayUTC = () => new Date().toISOString().slice(0, 10);
 
@@ -151,13 +154,14 @@ function readChannels() {
     const [name, pin = '', owner = ''] = line.split(':').map((p) => p.trim());
     if (name) channels.set(name.toLowerCase(), { name, pin, owner });
   }
-  for (const name of FREE_CHANNELS) channels.set(name.toLowerCase(), { name, pin: '', owner: '' });
+  // Older servers wrote Alpha and Bravo here.
+  for (const name of LOCAL_CHANNELS) channels.delete(name.toLowerCase());
   return { channels, comments };
 }
 
 let lastChannels = new Map<string, ChannelRecord>();
 
-/** Keyed by lower-case name. Always contains Alpha and Bravo, always without a PIN. */
+/** Keyed by lower-case name. Never contains Alpha or Bravo. */
 export function loadPermanentChannels(): Map<string, ChannelRecord> {
   try {
     lastChannels = readChannels().channels;

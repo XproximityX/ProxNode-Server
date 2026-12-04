@@ -4,8 +4,9 @@ import path from 'path';
 import { RoomServiceClient } from 'livekit-server-sdk';
 import {
   FREE_WAN_SEC,
+  RESERVED_MESSAGE,
   UserRecord,
-  isFreeChannel,
+  isReservedName,
   loadUsers,
   todayUTC,
   updateChannels,
@@ -210,7 +211,7 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
   app.delete('/admin/api/servers/:id', auth, async (req, res) => {
     const server = listServers().find((s) => s.id === String(req.params.id));
     if (!server) return res.status(404).json({ error: 'Not found' });
-    if (isFreeChannel(server.name)) return res.status(400).json({ error: 'Alpha and Bravo are permanent' });
+    if (server.isLandingHub) return res.status(400).json({ error: 'Regional Landing Servers are permanent' });
     try {
       let names = removeStored(server.name);
       if (server.permanent) {
@@ -450,7 +451,8 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
       return res.status(400).json({ error: 'Invalid channel' });
     }
     const key = name.toLowerCase();
-    if (isFreeChannel(key)) return res.status(400).json({ error: 'Alpha and Bravo are permanent and PIN-free' });
+    if (isReservedName(name)) return res.status(400).json({ error: RESERVED_MESSAGE });
+    if (name.includes('·')) return res.status(400).json({ error: 'Invalid channel' });
     if (isUserServer(name)) return res.status(409).json({ error: 'A user server already has that name' });
     const others = deps.takenNames().filter((n) => n.toLowerCase() !== key);
     if (name.includes(' / ') || clashesOnMesh(name, others)) {
@@ -465,7 +467,6 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
 
   app.delete('/admin/api/channels/:name', auth, async (req, res) => {
     const t = String(req.params.name ?? '').toLowerCase();
-    if (isFreeChannel(t)) return res.status(400).json({ error: 'Alpha and Bravo are permanent' });
     let roomName = req.params.name;
     updateChannels((channels) => {
       roomName = channels.get(t)?.name ?? roomName;

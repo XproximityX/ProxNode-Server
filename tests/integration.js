@@ -19,6 +19,8 @@ const PORT = 3901;
 const BASE = `http://127.0.0.1:${PORT}`;
 const KEY = 'test-admin-key';
 const HOUR = 3600_000;
+const REGIONS = ['AU/NZ', 'US/NA', 'UK', 'EU', 'Global'];
+const HUBS = ['Public', 'Industry & Trades', 'Outdoor & Marine', 'Off-Grid & Lifestyle'];
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'proxnode-test-'));
 let server, livekit, serverLog = '';
@@ -106,24 +108,56 @@ async function run() {
   const [alice, bob, carol, dave, freddy] = await Promise.all(['alice', 'bob', 'carol', 'dave', 'freddy'].map(login));
 
   let state = await tree(alice);
-  assert.deepEqual(names(state.servers), ['Alpha', 'Bravo']);
+  assert.equal(state.servers.length, REGIONS.length * HUBS.length);
   assert.deepEqual(state.myServers, []);
-  for (const name of ['Alpha', 'Bravo']) {
-    const s = state.servers.find((x) => x.name === name);
-    assert.equal(s.permanent, true);
-    assert.equal(s.hasPin, false);
-    assert.deepEqual(names(s.subChannels), ['Main']);
-    assert.ok(state.rooms.some((r) => r.name === name && r.permanent));
+  for (const region of REGIONS) {
+    const hubs = state.servers.filter((s) => s.region === region);
+    assert.deepEqual(names(hubs), HUBS);
+    for (const s of hubs) {
+      assert.ok(s.permanent && s.isLandingHub && !s.hasPin && s.visibility === 'public');
+      assert.deepEqual(names(s.subChannels), ['Lobby']);
+      assert.equal(s.subChannels[0].roomKey, `${region} · ${s.name} · Lobby`);
+    }
   }
-  ok('Alpha and Bravo defaults');
+  assert.ok(!state.rooms.some((r) => /alpha|bravo/i.test(r.name)));
+  // The mesh carries 24 bytes of a channel name.
+  const wire = state.servers.map((s) => Buffer.from(s.subChannels[0].roomKey.toLowerCase()).subarray(0, 24).toString('hex'));
+  assert.equal(new Set(wire).size, wire.length);
+  ok('every region has four landing hubs with a Lobby, and no cloud Alpha or Bravo');
 
-  const input = { name: 'Dig Crew', category: 'Industrial & Trades', visibility: 'public', pin: '1234' };
+  const hub = state.servers.find((s) => s.region === 'AU/NZ' && s.name === 'Industry & Trades');
+  const hubSubs = `/servers/${hub.id}/subchannels`;
+  for (const name of ['Alpha', 'bravo']) {
+    await expect(400, 'POST', '/servers', { token: alice, body: { name, region: 'UK', visibility: 'public' } });
+    await expect(400, 'POST', hubSubs, { token: alice, body: { name } });
+    await expect(403, 'POST', '/token', { token: alice, body: { roomName: name } });
+    await expect(403, 'POST', '/proxy-token', { body: { t2AuthToken: alice, roomName: name } });
+    await expect(400, 'POST', '/admin/api/channels', { admin: true, body: { name } });
+  }
+  ok('Alpha and Bravo are refused everywhere');
+
+  await expect(403, 'POST', hubSubs, { token: freddy, body: { name: 'Welding' } });
+  await expect(409, 'POST', hubSubs, { token: alice, body: { name: 'lobby' } });
+  await expect(200, 'POST', hubSubs, { token: alice, body: { name: 'Welding' } });
+  const { server: grown } = await expect(200, 'POST', hubSubs, { token: bob, body: { name: 'Sparkies' } });
+  assert.deepEqual(grown.subChannels.map((c) => c.roomKey), [
+    'AU/NZ · Industry & Trades · Lobby',
+    'Welding · AU/NZ · Industry & Trades',
+    'Sparkies · AU/NZ · Industry & Trades',
+  ]);
+  assert.deepEqual((await tree(alice)).ownedServers, []);
+  await expect(400, 'DELETE', `/admin/api/servers/${hub.id}`, { admin: true });
+  await expect(400, 'DELETE', `/admin/api${hubSubs}/lobby`, { admin: true });
+  await expect(200, 'POST', '/token', { token: freddy, body: { roomName: 'AU/NZ · Public · Lobby' } });
+  ok('hub sub-channels count against nobody; hubs and lobbies are permanent');
+
+  const input = { name: 'Dig Crew', region: 'AU/NZ', category: 'Industry & Trades', visibility: 'public', pin: '1234' };
   await expect(401, 'POST', '/servers', { body: input });
   await expect(403, 'POST', '/servers', { token: freddy, body: input });
-  for (const bad of [{ pin: '12' }, { pin: 'abcd' }, { category: 'Corporate' }, { category: 'Nope' }, { visibility: 'secret' }, { name: 'a/b' }, { name: 'x' }, { name: 'A'.repeat(21) }]) {
+  for (const bad of [{ pin: '12' }, { pin: 'abcd' }, { category: 'Corporate' }, { category: 'Nope' }, { region: '' }, { region: 'Mars' }, { visibility: 'secret' }, { name: 'a/b' }, { name: 'x' }, { name: 'A'.repeat(21) }]) {
     await expect(400, 'POST', '/servers', { token: alice, body: { ...input, ...bad } });
   }
-  await expect(409, 'POST', '/servers', { token: alice, body: { ...input, name: 'alpha' } });
+  await expect(409, 'POST', '/servers', { token: alice, body: { ...input, name: 'public' } });
   ok('refuses bad input, free accounts, Corporate and names too long for the mesh');
 
   const before = Date.now();
@@ -131,9 +165,11 @@ async function run() {
   assert.equal(created.hasPin, true);
   assert.equal('pin' in created, false);
   const saved = () => JSON.parse(fs.readFileSync(path.join(dir, 'servers.json'), 'utf8')).servers;
-  const record = saved()[0];
+  const mineSaved = () => saved().find((s) => s.name === 'Dig Crew');
+  const record = mineSaved();
   assert.equal(record.name, 'Dig Crew');
-  assert.equal(record.category, 'Industrial & Trades');
+  assert.equal(record.category, 'Industry & Trades');
+  assert.equal(record.region, 'AU/NZ');
   assert.equal(record.visibility, 'public');
   assert.equal(record.pin, '1234');
   assert.equal(record.createdBy, 'alice');
@@ -149,11 +185,11 @@ async function run() {
   for (let i = 1; i <= 7; i++) await expect(200, 'POST', subs, { token: alice, body: { name: `S${i}`, pin: '1234' } });
   await expect(403, 'POST', subs, { token: alice, body: { name: 'S8', pin: '1234' } });
   await expect(404, 'POST', '/servers/srv-nope/subchannels', { token: alice, body: { name: 'x1' } });
-  assert.equal(saved()[0].subChannels.length, 8);
+  assert.equal(mineSaved().subChannels.length, 8);
   ok('sub-channels need the PIN and stop at 8 including Main');
 
   const longest = 'B'.repeat(20);
-  const { server: long } = await expect(200, 'POST', '/servers', { token: bob, body: { name: longest, category: 'General', visibility: 'public' } });
+  const { server: long } = await expect(200, 'POST', '/servers', { token: bob, body: { name: longest, region: 'EU', visibility: 'public' } });
   await expect(200, 'POST', `/servers/${long.id}/subchannels`, { token: bob, body: { name: 'Crew' } });
   ok('the longest allowed server name still takes a sub-channel');
 
@@ -173,7 +209,7 @@ async function run() {
   assert.ok(!JSON.stringify(state).includes('1234'));
   ok('GET /rooms lists the tree and callsigns per sub-channel, never the PIN');
 
-  const { server: hidden } = await expect(200, 'POST', '/servers', { token: carol, body: { name: 'Hush', category: 'General', visibility: 'unlisted' } });
+  const { server: hidden } = await expect(200, 'POST', '/servers', { token: carol, body: { name: 'Hush', region: 'UK', visibility: 'unlisted' } });
   await enter(dave, 'Hush');
   const mine = await until('owner roster', async () => {
     const s = await tree(carol);
@@ -193,7 +229,7 @@ async function run() {
   for (const url of ['/admin/api/servers', '/admin/api/channels']) {
     await expect(401, 'GET', url);
     const admin = await expect(200, 'GET', url, { admin: true });
-    assert.deepEqual(names(admin.servers).sort(), [longest, 'Alpha', 'Bravo', 'Dig Crew', 'Hush'].sort());
+    assert.deepEqual(names(admin.servers.filter((s) => !s.isLandingHub)).sort(), [longest, 'Dig Crew', 'Hush'].sort());
     const dig = admin.servers.find((s) => s.name === 'Dig Crew');
     assert.equal(dig.pin, '1234');
     assert.equal(dig.createdBy, 'alice');
@@ -205,22 +241,20 @@ async function run() {
   }
   ok('admin endpoints return the whole hierarchy with PIN, owner and timers');
 
-  const make = { name: 'Depot', category: 'General', visibility: 'unlisted', pin: '4321', owner: 'Dave' };
+  const make = { name: 'Depot', region: 'US/NA', visibility: 'unlisted', pin: '4321', owner: 'Dave' };
   await expect(401, 'POST', '/admin/api/servers', { body: make });
   await expect(404, 'POST', '/admin/api/servers', { admin: true, body: { ...make, owner: 'nobody' } });
   await expect(403, 'POST', '/admin/api/servers', { admin: true, body: { ...make, owner: 'alice' } });
   const { id } = await expect(200, 'POST', '/admin/api/servers', { admin: true, body: make });
   assert.equal(saved().find((s) => s.id === id).createdBy, 'dave');
-  await expect(200, 'POST', '/admin/api/servers', { admin: true, body: { name: 'Ownerless 1', category: 'General', visibility: 'public' } });
-  await expect(200, 'POST', '/admin/api/servers', { admin: true, body: { name: 'Ownerless 2', category: 'General', visibility: 'public' } });
+  await expect(200, 'POST', '/admin/api/servers', { admin: true, body: { name: 'Ownerless 1', region: 'Global', visibility: 'public' } });
+  await expect(200, 'POST', '/admin/api/servers', { admin: true, body: { name: 'Ownerless 2', region: 'Global', visibility: 'public' } });
   await expect(200, 'POST', `/admin/api/servers/${id}/subchannels`, { admin: true, body: { name: 'Bay' } });
   const bay = saved().find((s) => s.id === id).subChannels.find((c) => c.name === 'Bay');
   await expect(200, 'DELETE', `/admin/api/servers/${id}/subchannels/${bay.id}`, { admin: true });
   await expect(400, 'DELETE', `/admin/api/servers/${id}/subchannels/main`, { admin: true });
   await expect(200, 'DELETE', `/admin/api/servers/${id}`, { admin: true });
   assert.ok(!saved().some((s) => s.id === id));
-  const alpha = (await tree(alice)).servers.find((s) => s.name === 'Alpha');
-  await expect(400, 'DELETE', `/admin/api/servers/${alpha.id}`, { admin: true });
   ok('admin creates and deletes servers and sub-channels');
 
   const guess = (pin) => ({ token: bob, body: { roomName: 'Dig Crew', pin } });
@@ -232,7 +266,7 @@ async function run() {
   for (let i = 0; i < 6; i++) await join(403, '');
   await expect(403, 'POST', subs, { token: bob, body: { name: 'Pit', pin: '0000' } });
   // A valid PIN of another server must not reset the count.
-  await expect(200, 'POST', '/admin/api/servers', { admin: true, body: { name: 'Decoy', category: 'General', visibility: 'public', pin: '5555' } });
+  await expect(200, 'POST', '/admin/api/servers', { admin: true, body: { name: 'Decoy', region: 'AU/NZ', visibility: 'public', pin: '5555' } });
   await until('decoy', async () => (await api('POST', '/token', { token: bob, body: { roomName: 'Decoy', pin: '5555' } })).status === 200);
   await expect(403, 'POST', '/proxy-token', { body: { t2AuthToken: bob, roomName: 'Dig Crew', pin: '0000' } });
   const locked = await join(429, '1234');
@@ -247,7 +281,7 @@ async function run() {
   await stopServer();
   const age = (hours) => {
     const servers = saved();
-    for (const s of servers.filter((x) => x.name === 'Dig Crew')) {
+    for (const s of servers.filter((x) => x.name === 'Dig Crew' || x.id === hub.id)) {
       s.lastActiveAt = Date.now() - hours * HOUR;
       for (const c of s.subChannels) c.lastActiveAt = s.lastActiveAt;
     }
@@ -273,7 +307,8 @@ async function run() {
     return s.myServers.length === 0 && s;
   });
   assert.ok(!saved().some((s) => s.name === 'Dig Crew'));
-  ok('after 72 h empty: erased');
+  assert.deepEqual(names(state.servers.find((s) => s.id === hub.id).subChannels), ['Lobby']);
+  ok('after 72 h empty: erased, while the hub and its Lobby remain');
 
   console.log(`${passed} checks passed`);
 }
