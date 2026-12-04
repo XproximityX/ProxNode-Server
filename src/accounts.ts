@@ -65,19 +65,29 @@ function leaseSecret(): string {
 const KEY_PATH = path.resolve(__dirname, '..', 'lease.ed25519.pem');
 let signingKey: crypto.KeyObject | null = null;
 
+/** Copying a PEM through Windows tools can leave it as UTF-16 or with a byte order mark. */
+function readPem(file: string): string {
+  const raw = fs.readFileSync(file);
+  const text = raw.toString(raw[0] === 0xff && raw[1] === 0xfe ? 'utf16le' : 'utf8');
+  return `${text.trim()}\n`; // trim() also drops a byte order mark
+}
+
 /** Created once and kept: its public half is built into the app, so a new key locks every installed app out of Pro. */
 function leaseKey(): crypto.KeyObject {
   if (signingKey) return signingKey;
   try {
-    signingKey = crypto.createPrivateKey(fs.readFileSync(KEY_PATH, 'utf8'));
+    signingKey = crypto.createPrivateKey(readPem(KEY_PATH));
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
     const pem = crypto.generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' });
     fs.writeFileSync(KEY_PATH, pem, { mode: 0o600, flag: 'wx' });
     signingKey = crypto.createPrivateKey(pem);
+    console.warn(`Generated a NEW lease key at ${KEY_PATH}: installed apps reject it until built with its public half.`);
   }
   return signingKey;
 }
+
+export const leaseKeyPath = KEY_PATH;
 
 /** Raw 32-byte public key, base64: the last 32 bytes of the SPKI encoding. */
 export const leasePublicKey = () =>

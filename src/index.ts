@@ -16,7 +16,7 @@ import {
   updateUsers,
   wanUsedToday,
 } from './store';
-import { allowedDevices, leasePublicKey, participantId, usernameOf } from './accounts';
+import { allowedDevices, leaseKeyPath, leasePublicKey, participantId, usernameOf } from './accounts';
 import { heartbeatLease } from './auth';
 import { registerUpgradeRoutes } from './upgrade';
 
@@ -499,7 +499,8 @@ try {
   console.error('Failed to seed channels.txt:', err);
 }
 
-leasePublicKey(); // creates lease.ed25519.pem now rather than at the first sign-in
+// Creates lease.ed25519.pem now rather than at the first sign-in. The key is read once: restart after replacing it.
+console.log(`Lease public key ${leasePublicKey()} (from ${leaseKeyPath})`);
 registerAuthRoutes(app, { openSession, registrationSlot });
 registerUpgradeRoutes(app);
 
