@@ -7,7 +7,6 @@ import {
   FREE_WAN_SEC,
   UserRecord,
   addWanUsage,
-  isFreeChannel,
   loadPermanentChannels,
   loadUsers,
   todayUTC,
@@ -130,7 +129,8 @@ async function syncRoomsFromLiveKit() {
     if (identity.startsWith(PROXY_PREFIX)) return users.get(identity.slice(PROXY_PREFIX.length))?.tier === 'pro';
     const user = users.get(identity);
     if (!user) return false;
-    return user.tier === 'pro' || (isFreeChannel(roomKey) && (wanRemaining(user) ?? 1) > 0);
+    // Alpha and Bravo also end here at 0: free accounts then stay on the BLE mesh.
+    return user.tier === 'pro' || (wanRemaining(user) ?? 1) > 0;
   };
 
   try {
@@ -312,7 +312,8 @@ app.post('/token', async (req, res) => {
   const key = roomName.toLowerCase();
   const isFree = user.tier === 'free';
   if (isFree && mode === 'create') return res.status(403).json({ error: 'Creating channels needs ProxChat Pro.' });
-  if (isFree && !isFreeChannel(key)) return res.status(403).json({ error: 'Free accounts can join Alpha and Bravo only.' });
+  // Free accounts may join any existing channel (with its PIN) on their daily minutes. The app offers only
+  // those it detects over BLE; the server cannot check that.
 
   try {
     await syncRoomsFromLiveKit();
