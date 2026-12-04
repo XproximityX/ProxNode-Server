@@ -20,7 +20,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("ProxNode Server Manager")]
 [assembly: AssemblyProduct("ProxNode")]
-[assembly: AssemblyVersion("2.0.0.0")]
+[assembly: AssemblyVersion("2.1.0.0")]
 
 namespace ProxNodeServerManager
 {
@@ -371,18 +371,21 @@ namespace ProxNodeServerManager
         string url = "", key = "";
         int generation; // bumped on every (re)connect: replies belonging to an older one are dropped
         int edits;      // a state fetched before the latest edit is stale and gets dropped
-        bool live, fetching, busy, filling;
+        bool live, fetching, fetchingAudit, busy, filling;
         int freeMinutes = 30;
         List<Dictionary<string, object>> users = new List<Dictionary<string, object>>();
         string selectedUser;
+        List<Dictionary<string, object>> audit = new List<Dictionary<string, object>>();
 
         ComboBox cmbTarget, cmbPlan;
-        TextBox txtKey, txtSearch, txtUser, txtPass, txtChan, txtPin, txtEscrow, txtCodes;
+        TextBox txtKey, txtSearch, txtUser, txtPass, txtChan, txtPin, txtEscrow, txtCodes, txtDevices, txtAuditSearch;
         Button btnShow;
         Label badge, status, userCount, insName, insInfo, lblSeats, lblService1, lblService2, lblLocalNote, lblRooms;
         Button btnFree, btnPro, btnLifetime, btnSeatDown, btnSeatUp, btnEscrow, btnCopyEscrow, btnExtend, btnQuota, btnDevices, btnDelete;
-        Button btnSaveUser, btnGenerate, btnSaveChannel, btnDeleteChannel, btnCloseRoom, btnUnrevoke;
-        DataGridView gridUsers, gridVouchers, gridRevoked, gridRooms;
+        Button btnSaveUser, btnGenerate, btnSaveChannel, btnDeleteChannel, btnCloseRoom, btnUnrevoke, btnCopyDevices;
+        Label auditCount;
+        string auditError = "";
+        DataGridView gridUsers, gridVouchers, gridRevoked, gridRooms, gridAudit;
         NumericUpDown numCodes;
         FlowLayoutPanel localControls;
         RichTextBox logs;
@@ -540,7 +543,7 @@ namespace ProxNodeServerManager
         void Disconnect()
         {
             generation++;
-            live = fetching = busy = false;
+            live = fetching = fetchingAudit = busy = false;
             url = key = "";
             ClearData();
             SetBadge("Not connected", Theme.Border);
@@ -663,7 +666,9 @@ namespace ProxNodeServerManager
         // Also works for a local server this window did not start.
         void RefreshState()
         {
-            if (fetching || !live) return;
+            if (!live) return;
+            RefreshAudit();
+            if (fetching) return;
             fetching = true;
             int asOf = edits;
             Api("GET", "/admin/api/state", null,
@@ -686,6 +691,30 @@ namespace ProxNodeServerManager
                     }
                     else SetBadge(gridRooms.Rows.Count > 0 ? "Offline (data may be stale)" : "Offline", Theme.Red);
                     if (status.Text != "ERROR: " + error) AppendLog("SYSTEM", "ERROR: " + error);
+                });
+        }
+
+        void RefreshAudit()
+        {
+            if (fetchingAudit) return;
+            fetchingAudit = true;
+            int asOf = edits;
+            Api("GET", "/admin/api/audit", null,
+                delegate(Dictionary<string, object> reply, long ms)
+                {
+                    fetchingAudit = false;
+                    if (asOf != edits) { RefreshAudit(); return; }
+                    audit = Records(reply, "entries");
+                    auditError = "";
+                    ShowAudit();
+                },
+                delegate(string error, int code)
+                {
+                    fetchingAudit = false;
+                    // A wrong key is already handled by the state request.
+                    auditError = code == 404 ? "This server has no audit log yet: update it."
+                        : code == 401 ? "" : "Audit log not refreshed: " + error;
+                    ShowAudit();
                 });
         }
 
@@ -772,6 +801,27 @@ namespace ProxNodeServerManager
             return Str(u, "accountId").Length > 0 ? Num(u, "devices") + "/" + Num(u, "maxDevices") : "-";
         }
 
+        static string DateAndTime(long ms)
+        {
+            return ms <= 0 ? "" : new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(ms).ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss");
+        }
+
+        static string[] DeviceIds(Dictionary<string, object> u)
+        {
+            return Records(u, "boundDevices").Select(d => Str(d, "deviceId")).ToArray();
+        }
+
+        static string DeviceDetails(Dictionary<string, object> u)
+        {
+            // An older server sends the count only.
+            if (!u.ContainsKey("boundDevices")) return "Not reported by this server.";
+            string[] blocks = Records(u, "boundDevices").Select(d =>
+                Str(d, "deviceId") + Environment.NewLine +
+                "  " + (Str(d, "label").Length > 0 ? Str(d, "label") : "(no label)") +
+                "  |  last seen " + DateAndTime(Num(d, "lastSeenAt"))).ToArray();
+            return blocks.Length > 0 ? string.Join(Environment.NewLine, blocks) : "No bound devices.";
+        }
+
         string Quota(Dictionary<string, object> u)
         {
             long used = Num(u, "wanUsedSec") / 60;
@@ -824,7 +874,7 @@ namespace ProxNodeServerManager
             ShowUsers();
 
             Fill(gridVouchers, Records(state, "vouchers").Select(v =>
-                new string[] { Str(v, "code"), Str(v, "code"), PlanLabel(Str(v, "plan")), Date(Num(v, "createdAt")), "Copy Code" }).ToList());
+                new string[] { Str(v, "code"), Str(v, "code"), PlanLabel(Str(v, "plan")), Date(Num(v, "createdAt")), "Copy Code", "Revoke" }).ToList());
 
             Fill(gridRevoked, Records(state, "revoked").Select(r =>
                 new string[] { Str(r, "accountId"), Str(r, "accountId"), Str(r, "accountHash"), Date(Num(r, "revokedAt")),
@@ -851,13 +901,16 @@ namespace ProxNodeServerManager
             string find = txtSearch.Text.Trim();
             List<string[]> rows = users
                 .Where(u => find.Length == 0 || new string[] { Str(u, "accountId"), Str(u, "username"), Str(u, "callsign"), PlanLabel(Str(u, "planType")) }
+                    .Concat(DeviceIds(u))
                     .Any(s => s.IndexOf(find, StringComparison.OrdinalIgnoreCase) >= 0))
                 .Select(u =>
                 {
                     string name = Str(u, "username");
                     string id = Str(u, "accountId");
                     string callsign = Str(u, "callsign");
-                    return new string[] { name, id.Length > 0 ? id : "-", callsign.Length > 0 ? callsign : name,
+                    string[] devices = DeviceIds(u);
+                    return new string[] { name, id.Length > 0 ? id : "-", devices.Length > 0 ? string.Join("\n", devices) : "-",
+                        callsign.Length > 0 ? callsign : name,
                         PlanLabel(Str(u, "planType")), Seats(u), Expiry(u), Escrow(u), Quota(u) };
                 }).ToList();
             Fill(gridUsers, rows);
@@ -865,12 +918,34 @@ namespace ProxNodeServerManager
             SelectUser(SelectedKey(gridUsers));
         }
 
+        void ShowAudit()
+        {
+            string find = txtAuditSearch.Text.Trim();
+            List<string[]> rows = audit.Select(e =>
+                {
+                    string what = Str(e, "transition").Length > 0 ? Str(e, "transition") : Str(e, "plan");
+                    string[] cells = { DateAndTime(Num(e, "at")), Str(e, "action"), Str(e, "accountId"), Str(e, "callsign"),
+                        what, Str(e, "voucher"), Str(e, "source"), Str(e, "seats") };
+                    // The first element is the row key.
+                    return new string[] { string.Join("|", new string[] { Str(e, "at"), Str(e, "action"), Str(e, "accountId"), Str(e, "voucher") }) }
+                        .Concat(cells).ToArray();
+                })
+                .Where(r => find.Length == 0 || r.Skip(1).Any(s => s.IndexOf(find, StringComparison.OrdinalIgnoreCase) >= 0))
+                .ToList();
+            Fill(gridAudit, rows);
+            auditCount.Text = auditError.Length > 0 ? auditError : rows.Count + " of " + audit.Count + " events (newest first)";
+            auditCount.ForeColor = auditError.Length > 0 ? Color.Orange : Theme.Muted;
+        }
+
         void ClearData()
         {
             if (gridRooms == null) return;
             users = new List<Dictionary<string, object>>();
+            audit = new List<Dictionary<string, object>>();
+            auditError = "";
+            auditCount.Text = "";
             filling = true;
-            foreach (DataGridView grid in new DataGridView[] { gridUsers, gridVouchers, gridRevoked, gridRooms }) grid.Rows.Clear();
+            foreach (DataGridView grid in new DataGridView[] { gridUsers, gridVouchers, gridRevoked, gridRooms, gridAudit }) grid.Rows.Clear();
             filling = false;
             userCount.Text = "";
             lblRooms.Text = "";
@@ -899,6 +974,7 @@ namespace ProxNodeServerManager
                 insInfo.Text = "Select a row to manage that account.";
                 lblSeats.Text = "-";
                 txtEscrow.Text = "";
+                txtDevices.Text = "";
             }
             else
             {
@@ -906,9 +982,12 @@ namespace ProxNodeServerManager
                 insName.Text = Str(u, "callsign").Length > 0 ? Str(u, "callsign") : name;
                 insInfo.Text = string.Join(Environment.NewLine, new string[] {
                     "Username:  " + name,
-                    "Account:  " + (id.Length > 0 ? id : "not signed in yet") + (Flag(u, "online") ? "   (online)" : ""),
                     "Plan:  " + PlanLabel(Str(u, "planType")) + "   |   Expiry: " + Expiry(u),
-                    "Devices:  " + Seats(u) + "   |   WAN today: " + Quota(u) });
+                    "Devices:  " + Seats(u) + "   |   WAN today: " + Quota(u),
+                    // Last, so that the bound device IDs sit directly under it.
+                    "Account:  " + (id.Length > 0 ? id : "not signed in yet") + (Flag(u, "online") ? "   (online)" : "") });
+                string devices = DeviceDetails(u);
+                if (txtDevices.Text != devices) txtDevices.Text = devices;
                 lblSeats.Text = Num(u, "maxDevices").ToString();
                 string escrow = Flag(u, "escrowReleased") ? Str(u, "escrowKey") : "";
                 if (txtEscrow.Text != escrow) txtEscrow.Text = escrow;
@@ -932,6 +1011,7 @@ namespace ProxNodeServerManager
             btnSeatUp.Enabled = any && plan != "FREE" && seats < 8;
             btnEscrow.Enabled = any && plan == "LIFETIME" && !Flag(u, "escrowReleased");
             btnCopyEscrow.Enabled = txtEscrow.Text.Length > 0;
+            btnCopyDevices.Enabled = u != null && DeviceIds(u).Length > 0;
             btnExtend.Enabled = account && plan != "LIFETIME";
             btnQuota.Enabled = any;
             btnDevices.Enabled = account;
@@ -1041,6 +1121,22 @@ namespace ProxNodeServerManager
             Edit("DELETE", "/admin/api/revocations/" + Esc(id), null, "Remove " + id + " from the revocation list", null);
         }
 
+        void RevokeVoucher(string code)
+        {
+            if (busy) return;
+            if (live && !ConfirmOnServer("Revoke voucher " + code + "? It can never be redeemed. This cannot be undone.")) return;
+            string ending = code.Substring(Math.Max(0, code.Length - 4));
+            Edit("DELETE", "/admin/api/vouchers/" + Esc(code), null, "Revoke voucher ending " + ending,
+                delegate { txtCodes.Lines = txtCodes.Lines.Where(l => l != code).ToArray(); });
+        }
+
+        void CopyDevices()
+        {
+            Dictionary<string, object> u = User();
+            if (u == null) return;
+            CopyText(string.Join(Environment.NewLine, DeviceIds(u)), "Device ID(s) of " + selectedUser + " copied to the clipboard.");
+        }
+
         void CopyText(string text, string note)
         {
             if (string.IsNullOrEmpty(text)) return;
@@ -1048,7 +1144,7 @@ namespace ProxNodeServerManager
             catch (Exception ex) { AppendLog("SYSTEM", "ERROR: could not copy: " + ex.Message); }
         }
 
-        void OpenWebAdmin()
+        void OpenStatusPage()
         {
             Uri uri = ParseTarget(cmbTarget.Text);
             if (uri == null) return;
@@ -1204,7 +1300,7 @@ namespace ProxNodeServerManager
                 Theme.Label("Target", Theme.Muted), cmbTarget,
                 Theme.Label("Admin Key", Theme.Muted), txtKey, btnShow,
                 Theme.Button("Connect / Refresh", Theme.Blue, delegate { Connect(true); }),
-                Theme.Button("Web Admin", Theme.Border, OpenWebAdmin),
+                Theme.Button("Status Page", Theme.Border, OpenStatusPage),
                 badge);
             row.BackColor = Theme.Surface;
             row.Padding = new Padding(16, 12, 16, 4);
@@ -1221,7 +1317,11 @@ namespace ProxNodeServerManager
 
         Control UsersTab()
         {
-            gridUsers = MakeGrid("Account ID:90", "Callsign:110", "Tier:90", "Seats (X/Y):60", "Expiry / Perpetual:90", "Escrow:70", "Quota:100");
+            gridUsers = MakeGrid("Account ID:85", "Device ID(s):170", "Callsign:100", "Tier:90", "Seats (X/Y):60", "Expiry / Perpetual:90", "Escrow:70", "Quota:100");
+            // One device ID per line.
+            gridUsers.Columns[1].DefaultCellStyle.WrapMode = DataGridViewTriState.True;
+            gridUsers.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.AllCells;
+            gridUsers.Columns[1].MinimumWidth = Px(175);
             txtSearch = Theme.TextBox(280);
             userCount = Theme.Label("", Theme.Muted);
             Panel list = Theme.Card(gridUsers, Theme.Row(Theme.Label("Search", Theme.Muted), txtSearch, userCount));
@@ -1253,6 +1353,15 @@ namespace ProxNodeServerManager
             txtEscrow.Font = new Font("Consolas", 8.5F);
             txtEscrow.TextChanged += delegate { UpdateActions(); };
 
+            txtDevices = Theme.TextBox(340);
+            txtDevices.ReadOnly = true;
+            txtDevices.Multiline = true;
+            txtDevices.ScrollBars = ScrollBars.Vertical;
+            txtDevices.Height = 96;
+            txtDevices.Font = new Font("Consolas", 8.5F);
+            Theme.DarkScrollbars(txtDevices);
+            btnCopyDevices = Theme.Button("Copy Device ID(s)", Theme.Border, CopyDevices);
+
             btnExtend = Theme.Button("+30d", Theme.Blue, delegate { UserAction("POST", "/extend", "Add 30 days", null); });
             btnQuota = Theme.Button("Reset Quota", Theme.Border, delegate { UserAction("POST", "/wan-reset", "Reset quota", null); });
             btnDevices = Theme.Button("Clear Devices", Theme.Border, delegate { UserAction("POST", "/clear-devices", "Clear devices", "Sign out every device of {0}?"); });
@@ -1270,7 +1379,7 @@ namespace ProxNodeServerManager
             inspector.AutoScroll = true;
             Theme.DarkScrollbars(inspector);
             inspector.Controls.AddRange(new Control[] {
-                insName, insInfo,
+                insName, insInfo, txtDevices, btnCopyDevices,
                 Section("Tier"), Group(btnFree, btnPro, btnLifetime),
                 Section("Seats (1-8)"), Group(btnSeatDown, lblSeats, btnSeatUp),
                 Section("Perpetual Escrow Key"), txtEscrow, Group(btnEscrow, btnCopyEscrow),
@@ -1340,12 +1449,14 @@ namespace ProxNodeServerManager
             txtCodes.Font = new Font("Consolas", 11F);
             Theme.DarkScrollbars(txtCodes);
 
-            gridVouchers = MakeGrid("Unused Code:180", "Tier:110", "Created:100", "Copy*:90");
+            gridVouchers = MakeGrid("Unused Code:170", "Tier:100", "Created:90", "Copy*:90", "Revoke*:80");
             gridVouchers.CellContentClick += delegate(object s, DataGridViewCellEventArgs e)
             {
-                if (e.RowIndex < 0 || e.ColumnIndex != 3) return;
+                if (e.RowIndex < 0 || e.ColumnIndex < 3) return;
+                // Read before any dialog: a refresh may move the rows while it is open.
                 string code = ((string[])gridVouchers.Rows[e.RowIndex].Tag)[0];
-                CopyText(code, code + " copied to the clipboard.");
+                if (e.ColumnIndex == 3) CopyText(code, code + " copied to the clipboard.");
+                else RevokeVoucher(code);
             };
 
             Panel list = Theme.Card(gridVouchers,
@@ -1363,6 +1474,15 @@ namespace ProxNodeServerManager
                 if (live && e.RowIndex >= 0 && e.ColumnIndex == 4) RemoveRevoked(((string[])gridRevoked.Rows[e.RowIndex].Tag)[0]);
             };
             return Theme.Card(gridRevoked, Theme.Row(btnUnrevoke));
+        }
+
+        Control AuditTab()
+        {
+            gridAudit = MakeGrid("Time:120", "Event:130", "Account ID:80", "Callsign:100", "Change / Plan:90", "Voucher:100", "Source:60", "Seats:45");
+            txtAuditSearch = Theme.TextBox(280);
+            auditCount = Theme.Label("", Theme.Muted);
+            txtAuditSearch.TextChanged += delegate { ShowAudit(); };
+            return Theme.Card(gridAudit, Theme.Row(Theme.Label("Filter", Theme.Muted), txtAuditSearch, auditCount));
         }
 
         Control ChannelsTab()
@@ -1475,8 +1595,8 @@ namespace ProxNodeServerManager
             Theme.DarkTitleBar(this);
 
             Control top = ConnectionBar();
-            string[] titles = { "Users && Seats", "Vouchers", "Revocations", "Channels, Rooms && Local Log" };
-            Control[] pages = { UsersTab(), VouchersTab(), RevocationsTab(), ChannelsTab() };
+            string[] titles = { "Users && Seats", "Vouchers", "Revocations", "Audit Log", "Channels, Rooms && Local Log" };
+            Control[] pages = { UsersTab(), VouchersTab(), RevocationsTab(), AuditTab(), ChannelsTab() };
 
             FlowLayoutPanel nav = Theme.Row();
             nav.Padding = new Padding(16, 12, 16, 0);
