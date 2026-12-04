@@ -461,5 +461,13 @@ registerAdminRoutes(app, {
     await syncRoomsFromLiveKit();
     return Array.from(roomCache.values());
   },
+  wanPendingSec: (user) => wanLive.get(user)?.pending ?? 0,
+  clearWanPending: (user) => {
+    const live = wanLive.get(user);
+    if (live) {
+      live.pending = 0;
+      live.last = Date.now();
+    }
+  },
 });
 app.listen(3001, '0.0.0.0', () => console.log('Token server running on 0.0.0.0:3001'));

@@ -4,6 +4,7 @@ import path from 'path';
 import { RoomServiceClient } from 'livekit-server-sdk';
 import {
   FREE_WAN_SEC,
+  UserRecord,
   isFreeChannel,
   loadUsers,
   todayUTC,
@@ -31,9 +32,14 @@ body{background:#000;color:#fff;max-width:900px;margin:auto;padding:20px}
 input{background:#18181b;border:1px solid #3f3f46;color:#fff;padding:8px;border-radius:8px;width:100%}
 button{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:8px 14px;font-weight:600;cursor:pointer}
 .del{background:#dc2626;padding:4px 10px;font-size:12px}
-.tier{padding:4px 10px;font-size:12px;min-width:56px}
+.tier{padding:4px 10px;font-size:12px;min-width:76px}
 .free{background:#3f3f46}
 .pro{background:#16a34a}
+.quota{background:#b45309;padding:4px 10px;font-size:12px}
+button:disabled{opacity:.5;cursor:wait}
+.acts{display:flex;gap:6px;flex-shrink:0}
+.meta{color:#a1a1aa;font-size:12px}
+#msg{color:#f87171;font-size:13px;min-height:16px}
 .item{display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid #222}
 </style>
 </head>
@@ -68,6 +74,7 @@ button{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:8px 14px
       <input id="up" placeholder="Password"/>
       <button id="addUBtn">Save</button>
     </div>
+    <div id="msg"></div>
     <div id="ul"></div>
   </div>
 </div>
@@ -108,18 +115,51 @@ button{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:8px 14px
           '</div></div>';
       }).join('');
 
-      document.getElementById('ul').innerHTML = s.users.map(function (u) {
-        var isFree = u.tier === 'free';
-        return '<div class="item"><div><b>' + esc(u.username) + '</b> ' +
-          (u.online ? '[ONLINE] ' : '') +
-          '<span style="color:#a1a1aa;font-size:12px">' +
-          (isFree ? 'WAN ' + Math.floor(u.wanUsedSec / 60) + 'm / ' + s.freeWanMinutes + 'm' : 'WAN unlimited') +
-          '</span></div><div>' +
-          '<button class="tier ' + (isFree ? 'free' : 'pro') + '" title="Switch to ' + (isFree ? 'PRO' : 'FREE') +
-          '" data-action="tier" data-name="' + esc(u.username) + '">' + (isFree ? 'FREE' : 'PRO') + '</button> ' +
-          '<button class="del" data-action="deluser" data-name="' + esc(u.username) + '">Remove</button></div></div>';
-      }).join('');
+      freeWanMinutes = s.freeWanMinutes;
+      // A click in flight keeps its row as it is: the 5 s refresh must not re-enable a pending button.
+      if (busy) return;
+      document.getElementById('ul').innerHTML = s.users.map(userRow).join('');
     });
+  }
+
+  var freeWanMinutes = 30;
+  var busy = 0;
+
+  function userRow(u) {
+    var isFree = u.tier === 'free';
+    var used = Math.floor(u.wanUsedSec / 60);
+    var name = esc(u.username);
+    return '<div class="item" data-user="' + name + '"><div><b>' + name + '</b> ' +
+      (u.online ? '[ONLINE] ' : '') +
+      '<span class="meta">' +
+      (isFree
+        ? 'WAN ' + used + 'm / ' + freeWanMinutes + 'm (' + Math.max(0, freeWanMinutes - used) + 'm left)'
+        : 'WAN unlimited' + (used ? ' (' + used + 'm used today)' : '')) +
+      '</span></div><div class="acts">' +
+      '<button class="tier ' + (isFree ? 'free' : 'pro') + '" title="Switch to ' + (isFree ? 'T2 PRO' : 'T1 FREE') +
+      '" data-action="tier" data-name="' + name + '">' + (isFree ? 'T1 FREE' : 'T2 PRO') + '</button>' +
+      '<button class="quota" title="Set WAN use for today back to 0 (' + freeWanMinutes + ' minutes left)" ' +
+      'data-action="quota" data-name="' + name + '">Reset ' + freeWanMinutes + 'm</button>' +
+      '<button class="del" data-action="deluser" data-name="' + name + '">Remove</button></div></div>';
+  }
+
+  /** Disables the row while the request runs, swaps in the row the server returns, then refreshes everything. */
+  function userAction(btn, path, method, confirmText) {
+    if (confirmText && !confirm(confirmText)) return;
+    var row = btn.closest('.item');
+    var buttons = row ? row.querySelectorAll('button') : [btn];
+    Array.prototype.forEach.call(buttons, function (b) { b.disabled = true; });
+    document.getElementById('msg').textContent = '';
+    busy++;
+    api(path, { method: method }).then(function (d) {
+      if (d && d.user && row) row.outerHTML = userRow(d.user);
+    }).catch(function (e) {
+      document.getElementById('msg').textContent = e.message || 'Request failed';
+      Array.prototype.forEach.call(buttons, function (b) { b.disabled = false; });
+    }).then(function () {
+      busy--;
+      return load();
+    }).catch(function () {});
   }
 
   function unlock() {
@@ -179,11 +219,14 @@ button{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:8px 14px
 
   document.getElementById('ul').addEventListener('click', function (e) {
     var btn = e.target.closest('[data-action]');
-    if (!btn) return;
+    if (!btn || btn.disabled) return;
+    var base = '/admin/api/users/' + encodeURIComponent(btn.dataset.name);
     if (btn.dataset.action === 'tier') {
-      api('/admin/api/users/' + encodeURIComponent(btn.dataset.name) + '/tier', { method: 'POST' }).then(load);
+      userAction(btn, base + '/tier', 'POST');
+    } else if (btn.dataset.action === 'quota') {
+      userAction(btn, base + '/wan-reset', 'POST');
     } else if (btn.dataset.action === 'deluser') {
-      api('/admin/api/users/' + encodeURIComponent(btn.dataset.name), { method: 'DELETE' }).then(load);
+      userAction(btn, base, 'DELETE', 'Remove ' + btn.dataset.name + '?');
     }
   });
 
@@ -205,6 +248,10 @@ interface AdminDeps {
   activeSessions: Map<string, string>;
   channelPins: Map<string, string>;
   getRoomsSnapshot: () => Promise<unknown[]>;
+  /** Free-tier LiveKit presence not yet written to users.txt, in seconds (key: lower-case username). */
+  wanPendingSec: (user: string) => number;
+  /** Drops that unwritten presence, so a quota reset is not undone by the next flush. */
+  clearWanPending: (user: string) => void;
 }
 
 export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
@@ -227,19 +274,25 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
 
   app.get('/admin', (_req, res) => res.type('html').send(ADMIN_HTML));
 
+  const onlineUsers = () => new Set(Array.from(deps.activeSessions.values()).map((u) => u.toLowerCase()));
+  const userView = (u: UserRecord, online: Set<string>) => {
+    const key = u.username.toLowerCase();
+    return {
+      username: u.username,
+      online: online.has(key),
+      tier: u.tier,
+      wanUsedSec: Math.min(FREE_WAN_SEC, wanUsedToday(u) + (u.tier === 'free' ? deps.wanPendingSec(key) : 0)),
+    };
+  };
+
   app.get('/admin/api/state', auth, async (_req, res) => {
     const rooms = await deps.getRoomsSnapshot().catch(() => []);
-    const online = new Set(Array.from(deps.activeSessions.values()).map((u) => u.toLowerCase()));
+    const online = onlineUsers();
     res.json({
       uptimeSeconds: Math.floor((Date.now() - startTime) / 1000),
       activeSessions: deps.activeSessions.size,
       freeWanMinutes: FREE_WAN_SEC / 60,
-      users: Array.from(loadUsers().values()).map((u) => ({
-        username: u.username,
-        online: online.has(u.username.toLowerCase()),
-        tier: u.tier,
-        wanUsedSec: wanUsedToday(u),
-      })),
+      users: Array.from(loadUsers().values()).map((u) => userView(u, online)),
       rooms,
     });
   });
@@ -262,15 +315,36 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
     res.json({ ok: true });
   });
 
+  /** T1 FREE <-> T2 PRO. Takes effect on the user's next request: every check reads users.txt. */
   app.post('/admin/api/users/:u/tier', auth, (req, res) => {
-    let tier = '';
+    let updated: UserRecord | null = null;
     updateUsers((users) => {
       const user = users.get(String(req.params.u ?? '').toLowerCase());
       if (!user) return;
       user.tier = user.tier === 'free' ? 'pro' : 'free';
-      tier = user.tier;
+      updated = { ...user };
     });
-    return tier ? res.json({ ok: true, tier }) : res.status(404).json({ error: 'Not found' });
+    const u = updated as UserRecord | null;
+    return u
+      ? res.json({ ok: true, tier: u.tier, user: userView(u, onlineUsers()) })
+      : res.status(404).json({ error: 'Not found' });
+  });
+
+  /** Today's WAN use back to 0, i.e. the full free allowance (30 minutes) left. */
+  app.post('/admin/api/users/:u/wan-reset', auth, (req, res) => {
+    const key = String(req.params.u ?? '').toLowerCase();
+    let updated: UserRecord | null = null;
+    updateUsers((users) => {
+      const user = users.get(key);
+      if (!user) return;
+      user.wanUsedSec = 0;
+      user.wanResetDate = todayUTC();
+      updated = { ...user };
+    });
+    const u = updated as UserRecord | null;
+    if (!u) return res.status(404).json({ error: 'Not found' });
+    deps.clearWanPending(key);
+    return res.json({ ok: true, wanRemainingSec: FREE_WAN_SEC, user: userView(u, onlineUsers()) });
   });
 
   app.delete('/admin/api/users/:u', auth, (req, res) => {
