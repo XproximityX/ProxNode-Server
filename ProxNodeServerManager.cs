@@ -10,6 +10,8 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -18,7 +20,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("ProxNode Server Manager")]
 [assembly: AssemblyProduct("ProxNode")]
-[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyVersion("2.0.0.0")]
 
 namespace ProxNodeServerManager
 {
@@ -185,38 +187,209 @@ namespace ProxNodeServerManager
         }
     }
 
+    /// <summary>
+    /// %APPDATA%\ProxNodeServerManager\config.json: the last target and one admin key per server, so a key is
+    /// only ever sent to the server it was typed for. Keys are encrypted for this Windows user (DPAPI).
+    /// </summary>
+    class Config
+    {
+        public string Url = "";
+        public Dictionary<string, string> Keys = new Dictionary<string, string>();
+
+        static string FilePath
+        {
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"ProxNodeServerManager\config.json"); }
+        }
+
+        public static Config Load(Action<string> warn)
+        {
+            try
+            {
+                if (File.Exists(FilePath))
+                    return new JavaScriptSerializer().Deserialize<Config>(File.ReadAllText(FilePath)) ?? new Config();
+            }
+            catch (Exception ex) { warn("Could not read config.json: " + ex.Message); }
+            return new Config();
+        }
+
+        public void Save()
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(FilePath));
+            File.WriteAllText(FilePath, new JavaScriptSerializer().Serialize(this));
+        }
+
+        public string KeyFor(string url)
+        {
+            string stored;
+            if (Keys == null || !Keys.TryGetValue(url, out stored)) return "";
+            try { return Encoding.UTF8.GetString(ProtectedData.Unprotect(Convert.FromBase64String(stored), null, DataProtectionScope.CurrentUser)); }
+            catch (Exception) { return ""; }
+        }
+
+        public void SetKey(string url, string key)
+        {
+            if (Keys == null) Keys = new Dictionary<string, string>();
+            Keys[url] = Convert.ToBase64String(ProtectedData.Protect(Encoding.UTF8.GetBytes(key), null, DataProtectionScope.CurrentUser));
+        }
+    }
+
+    static class Theme
+    {
+        public static readonly Color Window = Hex(0x0D1117);
+        public static readonly Color Surface = Hex(0x161B22);
+        public static readonly Color Border = Hex(0x21262D);
+        public static readonly Color Text = Hex(0xF0F6FC);
+        public static readonly Color Muted = Hex(0x8B949E);
+        public static readonly Color Green = Hex(0x238636);
+        public static readonly Color Blue = Hex(0x1F6FEB);
+        public static readonly Color Red = Hex(0xDA3633);
+        public static readonly Color Amber = Hex(0x9E6A03);
+        public static readonly Color Selection = Hex(0x1C3A5E);
+
+        static Color Hex(int rgb) { return Color.FromArgb((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255); }
+
+        [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+        static extern int SetWindowTheme(IntPtr hwnd, string app, string idList);
+        [DllImport("dwmapi.dll")]
+        static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
+
+        // Both are cosmetic and absent on old Windows.
+        public static void DarkScrollbars(Control c)
+        {
+            c.HandleCreated += delegate { try { SetWindowTheme(c.Handle, "DarkMode_Explorer", null); } catch (Exception) { } };
+        }
+
+        public static void DarkTitleBar(Form f)
+        {
+            f.HandleCreated += delegate
+            {
+                int on = 1;
+                try { DwmSetWindowAttribute(f.Handle, 20, ref on, 4); } catch (Exception) { }
+            };
+        }
+
+        public static Button Button(string text, Color color, Action click)
+        {
+            Button b = new Button();
+            b.Text = text;
+            b.AutoSize = true;
+            b.MinimumSize = new Size(76, 34);
+            b.Padding = new Padding(8, 0, 8, 0);
+            b.Margin = new Padding(0, 0, 8, 8);
+            b.FlatStyle = FlatStyle.Flat;
+            b.FlatAppearance.BorderSize = 0;
+            b.BackColor = color;
+            b.ForeColor = Color.White;
+            b.Cursor = Cursors.Hand;
+            b.UseVisualStyleBackColor = false;
+            b.EnabledChanged += delegate { b.BackColor = b.Enabled ? color : Border; };
+            // WinForms draws disabled flat text nearly black, which vanishes on a dark surface.
+            b.Paint += delegate(object s, PaintEventArgs e)
+            {
+                if (b.Enabled) return;
+                e.Graphics.Clear(Border);
+                TextRenderer.DrawText(e.Graphics, b.Text, b.Font, b.ClientRectangle, Muted,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            };
+            if (click != null) b.Click += delegate { click(); };
+            return b;
+        }
+
+        public static Label Label(string text, Color color)
+        {
+            Label l = new Label();
+            l.Text = text;
+            l.AutoSize = true;
+            l.ForeColor = color;
+            l.UseMnemonic = false;
+            l.Margin = new Padding(0, 8, 8, 8);
+            return l;
+        }
+
+        public static Label Heading(string text)
+        {
+            Label l = Label(text, Text);
+            l.Font = new Font("Segoe UI Semibold", 11F);
+            l.Margin = new Padding(0, 4, 8, 8);
+            return l;
+        }
+
+        public static TextBox TextBox(int width)
+        {
+            TextBox t = new TextBox();
+            t.Width = width;
+            t.BorderStyle = BorderStyle.FixedSingle;
+            t.BackColor = Window;
+            t.ForeColor = Text;
+            t.Margin = new Padding(0, 5, 12, 8);
+            return t;
+        }
+
+        public static FlowLayoutPanel Row(params Control[] items)
+        {
+            FlowLayoutPanel p = new FlowLayoutPanel();
+            p.Dock = DockStyle.Top;
+            p.AutoSize = true;
+            p.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+            p.Margin = new Padding(0);
+            p.Controls.AddRange(items);
+            return p;
+        }
+
+        /// <summary>A bordered surface. The first control fills it; the others stack above it in order.</summary>
+        public static Panel Card(Control fill, params Control[] top)
+        {
+            Panel card = new Panel();
+            card.Dock = DockStyle.Fill;
+            card.BackColor = Surface;
+            card.Padding = new Padding(14);
+            card.Margin = new Padding(6);
+            if (fill != null) card.Controls.Add(fill);
+            for (int i = top.Length - 1; i >= 0; i--) card.Controls.Add(top[i]);
+            card.Paint += delegate(object s, PaintEventArgs e) { ControlPaint.DrawBorder(e.Graphics, card.ClientRectangle, Border, ButtonBorderStyle.Solid); };
+            card.Resize += delegate { card.Invalidate(); };
+            return card;
+        }
+    }
+
     class MainForm : Form
     {
         const string FallbackDir = @"C:\ProxNode\Server";
         const string LiveKitExe = @"C:\livekit\livekit-server.exe";
         const string LiveKitArgs = "--dev --bind 0.0.0.0";
-        const string LocalUrl = "http://127.0.0.1:3001";
-        const string PublicAdminUrl = "https://proxnode.co.nz/admin";
-        // The server's own fallback when it has no admin.key (src/admin.ts).
+        const string RemotePreset = "Remote (https://proxnode.co.nz)";
+        const string LocalPreset = "Local (http://127.0.0.1:3001)";
+        // The server's own fallback when it has no admin.key (src/admin.ts). Only ever sent to this PC.
         const string DefaultAdminKey = "proxnode-admin-2026";
-        static readonly Color Back = Color.FromArgb(15, 15, 18);
-        static readonly Color Panel1 = Color.FromArgb(28, 28, 33);
-        static readonly Color Blue = Color.FromArgb(37, 99, 235);
-        static readonly Color Green = Color.FromArgb(22, 163, 74);
-        static readonly Color Red = Color.FromArgb(220, 38, 38);
-        static readonly Color Amber = Color.FromArgb(180, 83, 9);
-        static readonly Color Gray = Color.FromArgb(63, 63, 70);
+        const int RequestTimeoutMs = 15000;
 
         readonly string serverDir;
         readonly Service liveKit, server;
-        Label lblLk, lblSrv, lblRooms;
-        ListView lvRooms, lvUsers, lvVouchers, lvRevoked;
-        TextBox txtUser, txtPass, txtChan, txtPin;
-        ComboBox cmbPlan;
+        Config config;
+
+        // The connected server. Requests use these, never the text boxes, so half-typed input changes nothing.
+        string url = "", key = "";
+        int generation; // bumped on every (re)connect: replies belonging to an older one are dropped
+        int edits;      // a state fetched before the latest edit is stale and gets dropped
+        bool live, fetching, busy, filling;
+        int freeMinutes = 30;
+        List<Dictionary<string, object>> users = new List<Dictionary<string, object>>();
+        string selectedUser;
+
+        ComboBox cmbTarget, cmbPlan;
+        TextBox txtKey, txtSearch, txtUser, txtPass, txtChan, txtPin, txtEscrow, txtCodes;
+        Button btnShow;
+        Label badge, status, userCount, insName, insInfo, lblSeats, lblService1, lblService2, lblLocalNote, lblRooms;
+        Button btnFree, btnPro, btnLifetime, btnSeatDown, btnSeatUp, btnEscrow, btnCopyEscrow, btnExtend, btnQuota, btnDevices, btnDelete;
+        Button btnSaveUser, btnGenerate, btnSaveChannel, btnDeleteChannel, btnCloseRoom, btnUnrevoke;
+        DataGridView gridUsers, gridVouchers, gridRevoked, gridRooms;
         NumericUpDown numCodes;
+        FlowLayoutPanel localControls;
         RichTextBox logs;
         CheckBox chkVerbose;
-        readonly System.Windows.Forms.Timer roomTimer = new System.Windows.Forms.Timer();
-        bool fetching, filling;
-        int edits; // a state fetched before the latest edit is stale and gets dropped
-        int freeMinutes = 30;
-        readonly Dictionary<string, string> escrowKeys = new Dictionary<string, string>();
-        readonly Dictionary<string, int> seatCounts = new Dictionary<string, int>();
+        readonly List<Button> tabButtons = new List<Button>();
+        readonly List<Control> tabPages = new List<Control>();
+        readonly System.Windows.Forms.Timer poll = new System.Windows.Forms.Timer();
 
         static string ResolveServerDir()
         {
@@ -224,26 +397,34 @@ namespace ProxNodeServerManager
             return File.Exists(Path.Combine(here, "package.json")) ? here.TrimEnd('\\') : FallbackDir;
         }
 
+        bool HasServerFolder { get { return File.Exists(Path.Combine(serverDir, "package.json")); } }
+
         public MainForm()
         {
             serverDir = ResolveServerDir();
             liveKit = NewService("LIVEKIT", 7880, DescribeLiveKit);
             server = NewService("SERVER", 3001, DescribeServer);
             BuildUi();
-            SetBadge(lblLk, liveKit);
-            SetBadge(lblSrv, server);
+            config = Config.Load(delegate(string m) { AppendLog("SYSTEM", "ERROR: " + m); });
 
-            roomTimer.Interval = 3000;
-            roomTimer.Tick += delegate { RefreshState(); };
-            roomTimer.Start();
+            // A manager sitting in a server folder on the server itself starts on Local.
+            string saved = config.Url ?? "";
+            if (saved.Length == 0) saved = serverDir == FallbackDir && HasServerFolder ? "http://127.0.0.1:3001" : "https://proxnode.co.nz";
+            cmbTarget.Text = saved == "https://proxnode.co.nz" ? RemotePreset : saved == "http://127.0.0.1:3001" ? LocalPreset : saved;
+            TargetChanged();
+
+            poll.Interval = 4000;
+            poll.Tick += delegate { if (live) RefreshState(); };
+            poll.Start();
             Shown += delegate
             {
-                AppendLog("SYSTEM", "Server folder: " + serverDir);
-                if (!File.Exists(Path.Combine(serverDir, "package.json")))
-                    AppendLog("SYSTEM", "ERROR: no package.json in that folder.");
+                AppendLog("SYSTEM", HasServerFolder ? "Server folder: " + serverDir : "No server folder on this PC: remote management only.");
+                if (txtKey.Text.Length > 0) Connect(false);
             };
             FormClosing += OnClosingForm;
         }
+
+        // ---------- Local processes ----------
 
         Service NewService(string name, int port, Func<ProcessStartInfo> describe)
         {
@@ -253,12 +434,7 @@ namespace ProxNodeServerManager
             s.Describe = describe;
             s.Log = AppendLog;
             s.Ui = this;
-            s.Changed = delegate
-            {
-                if (lblLk == null) return;
-                SetBadge(lblLk, liveKit);
-                SetBadge(lblSrv, server);
-            };
+            s.Changed = delegate { UpdateServiceLabels(); };
             return s;
         }
 
@@ -273,11 +449,7 @@ namespace ProxNodeServerManager
         // Always through cmd.exe and .cmd shims, so the PowerShell execution policy (npm.ps1) never applies.
         ProcessStartInfo DescribeServer()
         {
-            if (!File.Exists(Path.Combine(serverDir, "package.json")))
-            {
-                AppendLog("SERVER", "ERROR: no package.json in " + serverDir);
-                return null;
-            }
+            if (!HasServerFolder) { AppendLog("SERVER", "ERROR: no package.json in " + serverDir); return null; }
             ProcessStartInfo info = new ProcessStartInfo("cmd.exe", "/d /c npm.cmd start");
             info.WorkingDirectory = serverDir;
             return info;
@@ -287,235 +459,648 @@ namespace ProxNodeServerManager
         {
             bool active = liveKit.Running || liveKit.Waiting || server.Running || server.Waiting;
             if (active && e.CloseReason == CloseReason.UserClosing &&
-                MessageBox.Show(this, "Closing the manager stops the server. Close it?", Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+                MessageBox.Show(this, "Closing the manager stops the local server. Close it?", Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
             {
                 e.Cancel = true;
                 return;
             }
-            roomTimer.Stop();
+            poll.Stop();
             server.Stop();
             liveKit.Stop();
         }
 
-        // ---------- UI ----------
-
-        static Button MakeButton(string text, Color color, Action click)
+        void UpdateServiceLabels()
         {
-            Button b = new Button();
-            b.Text = text;
-            b.AutoSize = true;
-            b.MinimumSize = new Size(80, 30);
-            b.FlatStyle = FlatStyle.Flat;
-            b.FlatAppearance.BorderSize = 0;
-            b.BackColor = color;
-            b.ForeColor = Color.White;
-            b.Click += delegate { click(); };
-            return b;
+            if (lblService2 == null) return;
+            SetServiceLabel(lblService1, "LiveKit SFU :7880", liveKit);
+            SetServiceLabel(lblService2, "Token Server :3001", server);
         }
 
-        static Label MakeLabel(string text)
+        static void SetServiceLabel(Label label, string title, Service s)
         {
-            Label l = new Label();
-            l.Text = text;
-            l.AutoSize = true;
-            l.Margin = new Padding(3, 9, 3, 3);
-            return l;
+            label.Text = title + ":  " + (s.Running ? "RUNNING" : s.Waiting ? "RESTARTING" : "STOPPED");
+            label.ForeColor = s.Running ? Color.LimeGreen : s.Waiting ? Color.Orange : Theme.Muted;
         }
 
-        static FlowLayoutPanel Row(params Control[] items)
+        // ---------- Connection ----------
+
+        /// <summary>"Remote (https://host)", "https://host" or a bare host; null if it is not an address.</summary>
+        static Uri ParseTarget(string text)
         {
-            FlowLayoutPanel p = new FlowLayoutPanel();
-            p.Dock = DockStyle.Top;
-            p.AutoSize = true;
-            p.Padding = new Padding(6);
-            p.Controls.AddRange(items);
-            return p;
+            string t = (text ?? "").Trim();
+            Match preset = Regex.Match(t, @"\((.+)\)$");
+            if (preset.Success) t = preset.Groups[1].Value.Trim();
+            if (t.Length == 0) return null;
+            if (t.IndexOf("://", StringComparison.Ordinal) < 0)
+                t = (Regex.IsMatch(t, @"^(localhost|127\.0\.0\.1)(:|/|$)", RegexOptions.IgnoreCase) ? "http://" : "https://") + t;
+            Uri uri;
+            if (!Uri.TryCreate(t, UriKind.Absolute, out uri) || (uri.Scheme != "http" && uri.Scheme != "https")) return null;
+            return uri;
         }
 
-        static ListView MakeList(params string[] columns)
+        static string BaseUrl(Uri uri)
         {
-            ListView lv = new ListView();
-            lv.Dock = DockStyle.Fill;
-            lv.View = View.Details;
-            lv.FullRowSelect = true;
-            lv.HideSelection = false;
-            lv.MultiSelect = false;
-            typeof(Control).GetProperty("DoubleBuffered", BindingFlags.NonPublic | BindingFlags.Instance).SetValue(lv, true, null);
-            lv.BackColor = Panel1;
-            lv.ForeColor = Color.White;
-            lv.BorderStyle = BorderStyle.None;
-            foreach (string c in columns) lv.Columns.Add(c, c == "Connected Participants" ? 320 : 150);
-            return lv;
+            string path = uri.AbsolutePath.TrimEnd('/');
+            if (path.EndsWith("/admin", StringComparison.OrdinalIgnoreCase)) path = path.Substring(0, path.Length - 6);
+            return uri.GetLeftPart(UriPartial.Authority) + path;
         }
 
-        static TextBox MakeText()
+        string LocalAdminKey()
         {
-            TextBox t = new TextBox();
-            t.Width = 160;
-            t.Margin = new Padding(3, 6, 10, 3);
-            return t;
-        }
-
-        static TabPage MakeTab(string title, Control fill, params Control[] top)
-        {
-            TabPage page = new TabPage(title);
-            page.BackColor = Back;
-            page.ForeColor = Color.White;
-            page.Controls.Add(fill);
-            for (int i = top.Length - 1; i >= 0; i--) page.Controls.Add(top[i]);
-            return page;
-        }
-
-        Control ServiceRow(string title, Service s, out Label status)
-        {
-            Label name = MakeLabel(title);
-            name.AutoSize = false;
-            name.Width = 190;
-            status = MakeLabel("");
-            status.AutoSize = false;
-            status.Width = 110;
-            status.Font = new Font("Segoe UI", 9F, FontStyle.Bold);
-            return Row(name, status,
-                MakeButton("Start", Green, s.Start),
-                MakeButton("Stop", Red, s.Stop),
-                MakeButton("Restart", Amber, s.Restart));
-        }
-
-        void BuildUi()
-        {
-            Text = "ProxNode Server Manager";
-            Font = new Font("Segoe UI", 9F);
-            BackColor = Back;
-            ForeColor = Color.White;
-            ClientSize = new Size(1040, 760);
-            MinimumSize = new Size(760, 560);
-            StartPosition = FormStartPosition.CenterScreen;
-            try { Icon = SystemIcons.Application; } catch (Exception) { }
-
-            Control header = Row(
-                MakeButton("Start All", Green, delegate { liveKit.Start(); server.Start(); }),
-                MakeButton("Stop All", Red, delegate { server.Stop(); liveKit.Stop(); }),
-                MakeButton("Restart All", Amber, delegate { server.Stop(); liveKit.Restart(); server.Start(); }),
-                MakeButton("Open Web Admin", Blue, delegate { OpenUrl(LocalUrl + "/admin"); }),
-                MakeButton("proxnode.co.nz Admin", Gray, delegate { OpenUrl(PublicAdminUrl); }),
-                MakeLabel("Server IP: " + LanIps()));
-
-            Control lkRow = ServiceRow("LiveKit SFU (:7880)", liveKit, out lblLk);
-            Control srvRow = ServiceRow("Token Server (:3001)", server, out lblSrv);
-
-            // Dashboard
-            lvRooms = MakeList("Channel Name", "Type", "PIN", "Users", "Connected Participants");
-            lblRooms = MakeLabel("Waiting for server...");
-            txtChan = MakeText();
-            txtPin = MakeText();
-            lvRooms.SelectedIndexChanged += delegate
+            try
             {
-                if (filling || lvRooms.SelectedItems.Count == 0) return;
-                txtChan.Text = lvRooms.SelectedItems[0].Text;
-                txtPin.Text = "";
-            };
-            TabPage dashboard = MakeTab("Dashboard & Channels", lvRooms,
-                lkRow, srvRow,
-                Row(MakeLabel("Channel:"), txtChan, MakeLabel("PIN (blank = open):"), txtPin,
-                    MakeButton("Add / Update", Blue, SaveChannel),
-                    MakeButton("Delete Channel", Red, DeleteChannel),
-                    MakeButton("Reset Room", Amber, CloseRoom)),
-                Row(MakeButton("Refresh", Gray, RefreshState), lblRooms));
+                string file = Path.Combine(serverDir, "admin.key");
+                if (File.Exists(file)) return File.ReadAllText(file).Trim();
+            }
+            catch (Exception ex) { AppendLog("SYSTEM", "ERROR: could not read admin.key: " + ex.Message); }
+            return "";
+        }
 
-            // Users
-            lvUsers = MakeList("Account ID", "Username", "Callsign", "Plan", "Devices", "Expires", "WAN Today", "Online", "Escrow Key");
-            int[] widths = { 90, 120, 110, 90, 60, 85, 150, 55, 75 };
-            for (int i = 0; i < widths.Length; i++) lvUsers.Columns[i].Width = widths[i];
-            txtUser = MakeText();
-            txtPass = MakeText();
-            lvUsers.SelectedIndexChanged += delegate
+        void TargetChanged()
+        {
+            Uri uri = ParseTarget(cmbTarget.Text);
+            Disconnect();
+            string typed = "";
+            if (uri != null)
             {
-                if (filling || lvUsers.SelectedItems.Count == 0) return;
-                txtUser.Text = (string)lvUsers.SelectedItems[0].Tag;
-                txtPass.Text = "";
-            };
-            TabPage users = MakeTab("Users & Accounts", lvUsers,
-                Row(MakeLabel("Username:"), txtUser, MakeLabel("Password / new PIN:"), txtPass,
-                    MakeButton("Add / Update", Blue, SaveUser)),
-                Row(MakeLabel("Selected:"),
-                    MakeButton("T1 FREE", Gray, delegate { SetTier("FREE"); }),
-                    MakeButton("T2 PRO", Green, delegate { SetTier("MONTHLY"); }),
-                    MakeButton("T3 LIFETIME", Green, delegate { SetTier("LIFETIME"); }),
-                    MakeButton("Reset Quota", Amber, delegate { UserAction("POST", "/wan-reset", null); }),
-                    MakeButton("+30 Days", Blue, delegate { UserAction("POST", "/extend", null); }),
-                    MakeButton("Clear Devices", Gray, delegate { UserAction("POST", "/clear-devices", "Sign out every device of {0}?"); }),
-                    MakeButton("Remove", Red, delegate { UserAction("DELETE", "", "Remove {0}?"); })),
-                Row(MakeLabel("Seats (1–8):"),
-                    MakeButton("-", Gray, delegate { ChangeSeats(-1); }),
-                    MakeButton("+", Gray, delegate { ChangeSeats(1); }),
-                    MakeButton("Approve Escrow", Amber, delegate { UserAction("POST", "/approve-escrow", "Release the Perpetual Escrow Key of {0}? It works offline forever."); }),
-                    MakeButton("Copy Escrow Key", Gray, CopyEscrowKey)));
+                // admin.key belongs to the server in this folder, so it wins locally and is never sent elsewhere.
+                if (uri.IsLoopback) typed = LocalAdminKey();
+                if (typed.Length == 0) typed = config.KeyFor(BaseUrl(uri));
+                if (typed.Length == 0 && uri.IsLoopback && HasServerFolder) typed = DefaultAdminKey;
+            }
+            txtKey.Text = typed;
 
-            // Vouchers
-            lvVouchers = MakeList("Unused Code", "Plan", "Created");
-            lvVouchers.Columns[0].Width = 220;
-            cmbPlan = new ComboBox();
-            cmbPlan.DropDownStyle = ComboBoxStyle.DropDownList;
-            cmbPlan.Items.AddRange(new object[] { "T2 PRO", "T3 LIFETIME" });
-            cmbPlan.SelectedIndex = 0;
-            cmbPlan.Margin = new Padding(3, 6, 10, 3);
-            numCodes = new NumericUpDown();
-            numCodes.Minimum = 1;
-            numCodes.Maximum = 50;
-            numCodes.Width = 60;
-            numCodes.Margin = new Padding(3, 7, 10, 3);
-            TabPage vouchers = MakeTab("Vouchers", lvVouchers,
-                Row(MakeLabel("Plan:"), cmbPlan, MakeLabel("Count:"), numCodes,
-                    MakeButton("Generate", Blue, Generate),
-                    MakeButton("Copy Selected", Gray, CopyCode)));
-
-            // Revoked accounts
-            lvRevoked = MakeList("Account ID", "Account Hash", "Revoked", "Status");
-            lvRevoked.Columns[3].Width = 280;
-            TabPage revoked = MakeTab("Revoked Accounts", lvRevoked,
-                Row(MakeButton("Remove from List", Red, RemoveRevoked)));
-
-            TabControl tabs = new TabControl();
-            tabs.Dock = DockStyle.Fill;
-            tabs.TabPages.AddRange(new TabPage[] { dashboard, users, vouchers, revoked });
-
-            logs = new RichTextBox();
-            logs.Dock = DockStyle.Fill;
-            logs.ReadOnly = true;
-            logs.WordWrap = false;
-            logs.BackColor = Color.Black;
-            logs.ForeColor = Color.Gainsboro;
-            logs.Font = new Font("Consolas", 9F);
-            logs.BorderStyle = BorderStyle.None;
-            chkVerbose = new CheckBox();
-            chkVerbose.Text = "Show Raw Logs";
-            chkVerbose.AutoSize = true;
-            chkVerbose.Margin = new Padding(10, 7, 10, 3);
-
-            SplitContainer split = new SplitContainer();
-            split.Dock = DockStyle.Fill;
-            split.Orientation = Orientation.Horizontal;
-            split.Size = new Size(1040, 710);
-            split.SplitterDistance = 450;
-            split.Panel1.Controls.Add(tabs);
-            split.Panel2.Controls.Add(logs);
-            split.Panel2.Controls.Add(Row(MakeLabel("Activity Log"), chkVerbose,
-                MakeButton("Clear Logs", Gray, delegate { logs.Clear(); })));
-
-            Controls.Add(split);
-            Controls.Add(header);
+            bool local = uri != null && uri.IsLoopback && HasServerFolder;
+            foreach (Button b in localControls.Controls.OfType<Button>()) b.Enabled = local;
+            lblLocalNote.Text = local
+                ? "Controlling the server in " + serverDir + "   |   LAN IP: " + LanIps()
+                : "Process controls need a 127.0.0.1 / localhost target and a server folder with package.json.";
         }
 
-        void SetBadge(Label label, Service s)
+        void Disconnect()
         {
-            label.Text = s.Running ? "RUNNING" : s.Waiting ? "RESTARTING" : "STOPPED";
-            label.ForeColor = s.Running ? Color.LimeGreen : s.Waiting ? Color.Orange : Color.Tomato;
+            generation++;
+            live = fetching = busy = false;
+            url = key = "";
+            ClearData();
+            SetBadge("Not connected", Theme.Border);
         }
 
-        void OpenUrl(string url)
+        void Connect(bool remember)
         {
-            try { Process.Start(url); }
-            catch (Exception ex) { AppendLog("SYSTEM", "ERROR: could not open " + url + ": " + ex.Message); }
+            Uri uri = ParseTarget(cmbTarget.Text);
+            if (uri == null) { Warn("Enter a server address, for example https://proxnode.co.nz"); return; }
+            string typed = txtKey.Text.Trim();
+            if (typed.Length == 0) { Warn("Enter the admin key of " + uri.Authority + "."); return; }
+            if (typed.Any(c => c < 32 || c > 126)) { Warn("The admin key may only contain plain ASCII characters."); return; }
+            if (remember && uri.Scheme == "http" && !uri.IsLoopback &&
+                !Confirm(uri.Authority + " is not encrypted: the admin key would cross the network in clear text. Connect anyway?")) return;
+
+            string next = BaseUrl(uri);
+            if (next != url || typed != key) Disconnect();
+            url = next;
+            key = typed;
+            live = true;
+            if (remember)
+            {
+                try
+                {
+                    config.Url = url;
+                    config.SetKey(url, key);
+                    config.Save();
+                }
+                catch (Exception ex) { AppendLog("SYSTEM", "ERROR: could not save config.json: " + ex.Message); }
+            }
+            SetBadge("Connecting...", Theme.Amber);
+            RefreshState();
+        }
+
+        void SetBadge(string text, Color color)
+        {
+            badge.Text = text;
+            badge.BackColor = color;
+        }
+
+        // ---------- /admin API: the server is the only reader and writer of its data ----------
+
+        static Dictionary<string, object> Parse(string json)
+        {
+            JavaScriptSerializer serializer = new JavaScriptSerializer();
+            serializer.MaxJsonLength = int.MaxValue;
+            return serializer.Deserialize<Dictionary<string, object>>(json);
+        }
+
+        static Dictionary<string, object> Send(string method, string address, string adminKey, object body)
+        {
+            HttpWebRequest request = (HttpWebRequest)WebRequest.Create(address);
+            request.Method = method;
+            request.Timeout = request.ReadWriteTimeout = RequestTimeoutMs;
+            request.AllowAutoRedirect = false; // the key header must not follow a redirect to another host
+            if (request.RequestUri.IsLoopback) request.Proxy = null;
+            request.Headers["x-admin-key"] = adminKey;
+            if (method != "GET")
+            {
+                byte[] data = Encoding.UTF8.GetBytes(body == null ? "" : new JavaScriptSerializer().Serialize(body));
+                request.ContentType = "application/json";
+                request.ContentLength = data.Length;
+                using (Stream stream = request.GetRequestStream()) stream.Write(data, 0, data.Length);
+            }
+            using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
+            {
+                if ((int)response.StatusCode >= 300)
+                    throw new InvalidOperationException("The server redirected to " + response.Headers["Location"] + "; enter that address as the target.");
+                using (StreamReader reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
+                    return Parse(reader.ReadToEnd());
+            }
+        }
+
+        static string ErrorText(Exception error, out int code)
+        {
+            code = 0;
+            WebException web = error as WebException;
+            HttpWebResponse response = web == null ? null : web.Response as HttpWebResponse;
+            if (response == null) return error.Message;
+            code = (int)response.StatusCode;
+            try
+            {
+                using (StreamReader reader = new StreamReader(response.GetResponseStream()))
+                    return Convert.ToString(Parse(reader.ReadToEnd())["error"]);
+            }
+            catch (Exception) { return error.Message; }
+        }
+
+        /// <summary>Runs on a worker thread; calls back on the UI thread, unless the connection changed meanwhile.</summary>
+        void Api(string method, string path, object body, Action<Dictionary<string, object>, long> done, Action<string, int> failed)
+        {
+            string address = url + path, adminKey = key;
+            int asked = generation;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                Dictionary<string, object> reply = null;
+                string error = null;
+                int code = 0;
+                Stopwatch watch = Stopwatch.StartNew();
+                try { reply = Send(method, address, adminKey, body); }
+                catch (Exception ex) { error = ErrorText(ex, out code); }
+                long ms = watch.ElapsedMilliseconds;
+                try
+                {
+                    BeginInvoke((MethodInvoker)delegate
+                    {
+                        if (asked != generation) return;
+                        if (error == null)
+                        {
+                            try { done(reply, ms); }
+                            catch (Exception ex) { failed("Unexpected reply: " + ex.Message, 0); }
+                        }
+                        else failed(error, code);
+                    });
+                }
+                catch (InvalidOperationException) { } // the window closed
+            });
+        }
+
+        // Also works for a local server this window did not start.
+        void RefreshState()
+        {
+            if (fetching || !live) return;
+            fetching = true;
+            int asOf = edits;
+            Api("GET", "/admin/api/state", null,
+                delegate(Dictionary<string, object> state, long ms)
+                {
+                    fetching = false;
+                    if (asOf != edits) { RefreshState(); return; }
+                    ShowState(state);
+                    bool local = new Uri(url).IsLoopback;
+                    SetBadge((local ? "Local" : "Remote") + " Online (" + ms + " ms)", Theme.Green);
+                },
+                delegate(string error, int code)
+                {
+                    fetching = false;
+                    if (code == 401)
+                    {
+                        live = false; // do not keep knocking with a wrong key
+                        ClearData();
+                        SetBadge("Admin key rejected", Theme.Red);
+                    }
+                    else SetBadge(gridRooms.Rows.Count > 0 ? "Offline (data may be stale)" : "Offline", Theme.Red);
+                    if (status.Text != "ERROR: " + error) AppendLog("SYSTEM", "ERROR: " + error);
+                });
+        }
+
+        void Edit(string method, string path, object body, string what, Action<Dictionary<string, object>> done)
+        {
+            if (!live) { Warn("Connect to a server first."); return; }
+            if (busy) return;
+            busy = true;
+            edits++;
+            UpdateActions();
+            Api(method, path, body,
+                delegate(Dictionary<string, object> reply, long ms)
+                {
+                    busy = false;
+                    edits++;
+                    AppendLog("SYSTEM", what + ": done.");
+                    UpdateActions();
+                    if (done != null) done(reply);
+                    RefreshState();
+                },
+                delegate(string error, int code)
+                {
+                    busy = false;
+                    edits++;
+                    UpdateActions();
+                    AppendLog("SYSTEM", "ERROR: " + what + " failed: " + error);
+                    Warn(what + " failed: " + error);
+                    RefreshState();
+                });
+        }
+
+        // ---------- Showing the state ----------
+
+        // An older server may omit newer fields.
+        static string Str(Dictionary<string, object> r, string name)
+        {
+            object v;
+            return r.TryGetValue(name, out v) ? Convert.ToString(v) : "";
+        }
+
+        static long Num(Dictionary<string, object> r, string name)
+        {
+            object v;
+            return r.TryGetValue(name, out v) && v != null ? Convert.ToInt64(v) : 0;
+        }
+
+        static bool Flag(Dictionary<string, object> r, string name)
+        {
+            object v;
+            return r.TryGetValue(name, out v) && v != null && Convert.ToBoolean(v);
+        }
+
+        static List<Dictionary<string, object>> Records(Dictionary<string, object> state, string name)
+        {
+            object v;
+            return state.TryGetValue(name, out v) && v is ArrayList
+                ? ((ArrayList)v).Cast<Dictionary<string, object>>().ToList()
+                : new List<Dictionary<string, object>>();
+        }
+
+        static string PlanLabel(string plan)
+        {
+            return plan == "FREE" ? "T1 FREE" : plan == "MONTHLY" ? "T2 PRO" : plan == "LIFETIME" ? "T3 LIFETIME" : plan;
+        }
+
+        static string Date(long ms)
+        {
+            return ms <= 0 ? "" : new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(ms).ToLocalTime().ToString("yyyy-MM-dd");
+        }
+
+        static string Expiry(Dictionary<string, object> u)
+        {
+            string plan = Str(u, "planType");
+            return plan == "MONTHLY" ? Date(Num(u, "tierExpiresAt")) : plan == "LIFETIME" ? "Perpetual" : "-";
+        }
+
+        static string Escrow(Dictionary<string, object> u)
+        {
+            return Str(u, "planType") != "LIFETIME" ? "-" : Flag(u, "escrowReleased") ? "Released" : "HELD";
+        }
+
+        static string Seats(Dictionary<string, object> u)
+        {
+            return Str(u, "accountId").Length > 0 ? Num(u, "devices") + "/" + Num(u, "maxDevices") : "-";
+        }
+
+        string Quota(Dictionary<string, object> u)
+        {
+            long used = Num(u, "wanUsedSec") / 60;
+            return Str(u, "tier") == "free"
+                ? used + " / " + freeMinutes + " min"
+                : "Unlimited" + (used > 0 ? " (" + used + "m)" : "");
+        }
+
+        /// <summary>Replaces the rows only when something changed, keeping the selection and scroll position.</summary>
+        void Fill(DataGridView grid, List<string[]> rows)
+        {
+            Func<IEnumerable<string>, string> join = cells => string.Join("\t", cells.ToArray());
+            IEnumerable<string> before = grid.Rows.Cast<DataGridViewRow>().Select(r => join((string[])r.Tag));
+            if (before.SequenceEqual(rows.Select(r => join(r)))) return;
+            string selected = SelectedKey(grid);
+            int top = grid.FirstDisplayedScrollingRowIndex;
+            filling = true;
+            grid.Rows.Clear();
+            foreach (string[] cells in rows)
+            {
+                // cells[0] is the row key; the rest are the visible columns.
+                int i = grid.Rows.Add(cells.Skip(1).Cast<object>().ToArray());
+                grid.Rows[i].Tag = cells;
+            }
+            grid.ClearSelection();
+            grid.CurrentCell = null;
+            foreach (DataGridViewRow row in grid.Rows)
+                if (((string[])row.Tag)[0] == selected)
+                {
+                    grid.CurrentCell = row.Cells[0];
+                    row.Selected = true;
+                }
+            if (top >= 0 && grid.Rows.Count > 0)
+            {
+                try { grid.FirstDisplayedScrollingRowIndex = Math.Min(top, grid.Rows.Count - 1); }
+                catch (InvalidOperationException) { } // grid not visible yet
+            }
+            filling = false;
+        }
+
+        static string SelectedKey(DataGridView grid)
+        {
+            return grid.SelectedRows.Count > 0 ? ((string[])grid.SelectedRows[0].Tag)[0] : null;
+        }
+
+        void ShowState(Dictionary<string, object> state)
+        {
+            freeMinutes = (int)Num(state, "freeWanMinutes");
+            users = Records(state, "users");
+            ShowUsers();
+
+            Fill(gridVouchers, Records(state, "vouchers").Select(v =>
+                new string[] { Str(v, "code"), Str(v, "code"), PlanLabel(Str(v, "plan")), Date(Num(v, "createdAt")), "Copy Code" }).ToList());
+
+            Fill(gridRevoked, Records(state, "revoked").Select(r =>
+                new string[] { Str(r, "accountId"), Str(r, "accountId"), Str(r, "accountHash"), Date(Num(r, "revokedAt")),
+                    "Reset Confirmed (" + Num(r, "confirmed") + "/" + Num(r, "total") + " devices)", "Remove from List" }).ToList());
+
+            List<string[]> rooms = Records(state, "rooms").Select(r =>
+            {
+                object list;
+                string people = r.TryGetValue("participants", out list) && list is ArrayList
+                    ? string.Join(", ", ((ArrayList)list).Cast<object>().Select(o => Convert.ToString(o)).ToArray())
+                    : "";
+                return new string[] { Str(r, "name"), Str(r, "name"), Flag(r, "permanent") ? "Permanent" : "Temporary",
+                    Flag(r, "hasPin") ? "PIN" : "Open", Str(r, "numParticipants"), people };
+            }).ToList();
+            Fill(gridRooms, rooms);
+
+            lblRooms.Text = rooms.Count + " channels  |  " + Num(state, "activeSessions") + " sessions  |  uptime " +
+                Num(state, "uptimeSeconds") / 60 + "m  |  updated " + DateTime.Now.ToString("HH:mm:ss");
+            UpdateActions();
+        }
+
+        void ShowUsers()
+        {
+            string find = txtSearch.Text.Trim();
+            List<string[]> rows = users
+                .Where(u => find.Length == 0 || new string[] { Str(u, "accountId"), Str(u, "username"), Str(u, "callsign"), PlanLabel(Str(u, "planType")) }
+                    .Any(s => s.IndexOf(find, StringComparison.OrdinalIgnoreCase) >= 0))
+                .Select(u =>
+                {
+                    string name = Str(u, "username");
+                    string id = Str(u, "accountId");
+                    string callsign = Str(u, "callsign");
+                    return new string[] { name, id.Length > 0 ? id : "-", callsign.Length > 0 ? callsign : name,
+                        PlanLabel(Str(u, "planType")), Seats(u), Expiry(u), Escrow(u), Quota(u) };
+                }).ToList();
+            Fill(gridUsers, rows);
+            userCount.Text = rows.Count + " of " + users.Count + " users";
+            SelectUser(SelectedKey(gridUsers));
+        }
+
+        void ClearData()
+        {
+            if (gridRooms == null) return;
+            users = new List<Dictionary<string, object>>();
+            filling = true;
+            foreach (DataGridView grid in new DataGridView[] { gridUsers, gridVouchers, gridRevoked, gridRooms }) grid.Rows.Clear();
+            filling = false;
+            userCount.Text = "";
+            lblRooms.Text = "";
+            txtCodes.Text = "";
+            SelectUser(null);
+        }
+
+        Dictionary<string, object> User()
+        {
+            return selectedUser == null ? null : users.FirstOrDefault(u => Str(u, "username") == selectedUser);
+        }
+
+        void SelectUser(string name)
+        {
+            // Only a change of selection touches the form, so a refresh never erases what is being typed.
+            if (name != selectedUser)
+            {
+                if (name != null) { txtUser.Text = name; txtPass.Text = ""; }
+                else if (txtUser.Text == selectedUser) txtUser.Text = "";
+                selectedUser = name;
+            }
+            Dictionary<string, object> u = User();
+            if (u == null)
+            {
+                insName.Text = "No user selected";
+                insInfo.Text = "Select a row to manage that account.";
+                lblSeats.Text = "-";
+                txtEscrow.Text = "";
+            }
+            else
+            {
+                string id = Str(u, "accountId");
+                insName.Text = Str(u, "callsign").Length > 0 ? Str(u, "callsign") : name;
+                insInfo.Text = string.Join(Environment.NewLine, new string[] {
+                    "Username:  " + name,
+                    "Account:  " + (id.Length > 0 ? id : "not signed in yet") + (Flag(u, "online") ? "   (online)" : ""),
+                    "Plan:  " + PlanLabel(Str(u, "planType")) + "   |   Expiry: " + Expiry(u),
+                    "Devices:  " + Seats(u) + "   |   WAN today: " + Quota(u) });
+                lblSeats.Text = Num(u, "maxDevices").ToString();
+                string escrow = Flag(u, "escrowReleased") ? Str(u, "escrowKey") : "";
+                if (txtEscrow.Text != escrow) txtEscrow.Text = escrow;
+            }
+            UpdateActions();
+        }
+
+        void UpdateActions()
+        {
+            if (btnUnrevoke == null) return;
+            bool ready = live && !busy;
+            Dictionary<string, object> u = User();
+            bool any = ready && u != null;
+            string plan = u == null ? "" : Str(u, "planType");
+            bool account = any && Str(u, "accountId").Length > 0;
+            long seats = u == null ? 0 : Num(u, "maxDevices");
+            btnFree.Enabled = any && plan != "FREE";
+            btnPro.Enabled = any && plan != "MONTHLY";
+            btnLifetime.Enabled = any && plan != "LIFETIME";
+            btnSeatDown.Enabled = any && plan != "FREE" && seats > 1;
+            btnSeatUp.Enabled = any && plan != "FREE" && seats < 8;
+            btnEscrow.Enabled = any && plan == "LIFETIME" && !Flag(u, "escrowReleased");
+            btnCopyEscrow.Enabled = txtEscrow.Text.Length > 0;
+            btnExtend.Enabled = account && plan != "LIFETIME";
+            btnQuota.Enabled = any;
+            btnDevices.Enabled = account;
+            btnDelete.Enabled = any;
+            btnSaveUser.Enabled = btnGenerate.Enabled = btnSaveChannel.Enabled = ready;
+            string channel = txtChan.Text.Trim();
+            btnCloseRoom.Enabled = ready && channel.Length > 0;
+            btnDeleteChannel.Enabled = ready && channel.Length > 0 && !Regex.IsMatch(channel, "^(alpha|bravo)$", RegexOptions.IgnoreCase);
+            btnUnrevoke.Enabled = ready && SelectedKey(gridRevoked) != null;
+        }
+
+        // ---------- Actions ----------
+
+        static string Esc(string segment) { return Uri.EscapeDataString(segment); }
+
+        /// <summary>Names the server in every question, so a remote change is never mistaken for a local one.</summary>
+        bool ConfirmOnServer(string question)
+        {
+            return live && Confirm(question + Environment.NewLine + Environment.NewLine + "Server: " + url);
+        }
+
+        void UserAction(string method, string action, string what, string question)
+        {
+            string name = selectedUser;
+            if (name == null || (question != null && !ConfirmOnServer(string.Format(question, name)))) return;
+            Edit(method, "/admin/api/users/" + Esc(name) + action, null, what + " for " + name, null);
+        }
+
+        void SetTier(string plan)
+        {
+            Dictionary<string, object> u = User();
+            if (u == null) return;
+            string name = selectedUser;
+            string current = Str(u, "planType");
+            bool downgrade = plan == "FREE" || (plan == "MONTHLY" && current == "LIFETIME");
+            if (downgrade && !ConfirmOnServer("Downgrade " + name + " to " + PlanLabel(plan) + "? The account goes on the signed revocation list.")) return;
+            Dictionary<string, object> body = new Dictionary<string, object>();
+            body["planType"] = plan;
+            Edit("POST", "/admin/api/users/" + Esc(name) + "/tier", body, "Set " + name + " to " + PlanLabel(plan), null);
+        }
+
+        void ChangeSeats(int step)
+        {
+            Dictionary<string, object> u = User();
+            if (u == null) return;
+            long seats = Math.Max(1, Math.Min(8, Num(u, "maxDevices") + step));
+            Dictionary<string, object> body = new Dictionary<string, object>();
+            body["seats"] = seats;
+            Edit("POST", "/admin/api/users/" + Esc(selectedUser) + "/seats", body, "Set " + selectedUser + " to " + seats + " seat(s)", null);
+        }
+
+        void SaveUser()
+        {
+            string name = txtUser.Text.Trim();
+            string password = txtPass.Text.Trim();
+            if (name.Length == 0 || password.Length == 0) { Warn("Enter a username and a password / new PIN."); return; }
+            if (users.Any(u => string.Equals(Str(u, "username"), name, StringComparison.OrdinalIgnoreCase)) &&
+                !ConfirmOnServer(name + " already exists. Replace its password / PIN?")) return;
+            Dictionary<string, object> body = new Dictionary<string, object>();
+            body["username"] = name;
+            body["password"] = password;
+            Edit("POST", "/admin/api/users", body, "Save user " + name, delegate { txtPass.Text = ""; });
+        }
+
+        void Generate()
+        {
+            Dictionary<string, object> body = new Dictionary<string, object>();
+            body["plan"] = cmbPlan.SelectedIndex == 0 ? "MONTHLY" : "LIFETIME";
+            body["count"] = (int)numCodes.Value;
+            Edit("POST", "/admin/api/vouchers", body, "Generate " + numCodes.Value + " " + cmbPlan.Text + " voucher(s)",
+                delegate(Dictionary<string, object> reply)
+                {
+                    string[] codes = ((ArrayList)reply["codes"]).Cast<object>().Select(o => Convert.ToString(o)).ToArray();
+                    txtCodes.Text = string.Join(Environment.NewLine, codes);
+                    CopyText(txtCodes.Text, codes.Length + " new code(s) copied to the clipboard.");
+                });
+        }
+
+        void SaveChannel()
+        {
+            string name = txtChan.Text.Trim();
+            if (name.Length == 0) { Warn("Enter a channel name."); return; }
+            Dictionary<string, object> body = new Dictionary<string, object>();
+            body["name"] = name;
+            body["pin"] = txtPin.Text.Trim();
+            Edit("POST", "/admin/api/channels", body, "Save channel " + name, delegate { txtPin.Text = ""; });
+        }
+
+        void DeleteChannel()
+        {
+            string name = txtChan.Text.Trim();
+            if (!ConfirmOnServer("Delete channel '" + name + "'?")) return;
+            Edit("DELETE", "/admin/api/channels/" + Esc(name), null, "Delete channel " + name, null);
+        }
+
+        void CloseRoom()
+        {
+            string name = txtChan.Text.Trim();
+            if (!ConfirmOnServer("Disconnect everyone in '" + name + "'?")) return;
+            Edit("POST", "/admin/api/rooms/" + Esc(name) + "/close", null, "Reset room " + name, null);
+        }
+
+        void RemoveRevoked(string id)
+        {
+            if (id == null || busy) return;
+            if (!ConfirmOnServer("Remove " + id + " from the revocation list? Phones that have not heard it keep their key.")) return;
+            Edit("DELETE", "/admin/api/revocations/" + Esc(id), null, "Remove " + id + " from the revocation list", null);
+        }
+
+        void CopyText(string text, string note)
+        {
+            if (string.IsNullOrEmpty(text)) return;
+            try { Clipboard.SetText(text); AppendLog("SYSTEM", note); }
+            catch (Exception ex) { AppendLog("SYSTEM", "ERROR: could not copy: " + ex.Message); }
+        }
+
+        void OpenWebAdmin()
+        {
+            Uri uri = ParseTarget(cmbTarget.Text);
+            if (uri == null) return;
+            string address = BaseUrl(uri) + "/admin";
+            try { Process.Start(address); }
+            catch (Exception ex) { AppendLog("SYSTEM", "ERROR: could not open " + address + ": " + ex.Message); }
+        }
+
+        void Warn(string message)
+        {
+            MessageBox.Show(this, message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+
+        bool Confirm(string message)
+        {
+            return MessageBox.Show(this, message, Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+        }
+
+        // ---------- Logs ----------
+
+        static readonly Regex Ansi = new Regex(@"\x1B\[[0-9;]*[A-Za-z]");
+        // LiveKit is very chatty; only these lines are shown unless "Show Raw Logs" is ticked.
+        static readonly Regex Notable = new Regex("joined|left|disconnect|closing|room_started|room_finished|created|deleted|closed|error|fail|invalid|denied|eaddrinuse|listening on|starting", RegexOptions.IgnoreCase);
+        static readonly Regex Problem = new Regex("error|fail|eaddrinuse|denied", RegexOptions.IgnoreCase);
+
+        void AppendLog(string source, string line)
+        {
+            if (logs == null || logs.IsDisposed) return;
+            line = Ansi.Replace(line, "");
+            if (line.Trim().Length == 0) return;
+            // The status bar shows the manager's own messages on every tab.
+            if (source == "SYSTEM")
+            {
+                status.Text = line;
+                status.ForeColor = Problem.IsMatch(line) ? Color.Tomato : Theme.Muted;
+            }
+            bool ownMessage = line.StartsWith("Start") || line.StartsWith("Stop") || line.StartsWith("Restart") || line.StartsWith("Port ");
+            if (source == "LIVEKIT" && !chkVerbose.Checked && !ownMessage && !Notable.IsMatch(line)) return;
+            if (logs.TextLength > 400000)
+            {
+                logs.Select(0, 200000);
+                logs.ReadOnly = false;
+                logs.SelectedText = "";
+                logs.ReadOnly = true;
+            }
+            logs.SelectionStart = logs.TextLength;
+            logs.SelectionLength = 0;
+            logs.SelectionColor = Problem.IsMatch(line) ? Color.Tomato
+                : source == "LIVEKIT" ? Color.SkyBlue : source == "SERVER" ? Color.PaleGreen : Theme.Text;
+            logs.AppendText(DateTime.Now.ToString("HH:mm:ss") + " [" + source + "] " + line + Environment.NewLine);
+            logs.SelectionStart = logs.TextLength;
+            logs.ScrollToCaret();
         }
 
         static string LanIps()
@@ -533,361 +1118,410 @@ namespace ProxNodeServerManager
             return "127.0.0.1";
         }
 
-        // ---------- Logs ----------
+        // ---------- UI ----------
 
-        static readonly Regex Ansi = new Regex(@"\x1B\[[0-9;]*[A-Za-z]");
-        // LiveKit is very chatty; only these lines are shown unless "Show Raw Logs" is ticked.
-        static readonly Regex Notable = new Regex("joined|left|disconnect|closing|room_started|room_finished|created|deleted|closed|error|fail|invalid|denied|eaddrinuse|listening on|starting", RegexOptions.IgnoreCase);
-        static readonly Regex Problem = new Regex("error|fail|eaddrinuse|denied", RegexOptions.IgnoreCase);
-
-        void AppendLog(string source, string line)
+        int Px(int value)
         {
-            if (logs == null || logs.IsDisposed) return;
-            line = Ansi.Replace(line, "");
-            if (line.Trim().Length == 0) return;
-            bool ownMessage = line.StartsWith("Start") || line.StartsWith("Stop") || line.StartsWith("Restart") || line.StartsWith("Port ");
-            if (source == "LIVEKIT" && !chkVerbose.Checked && !ownMessage && !Notable.IsMatch(line)) return;
-            if (logs.TextLength > 400000)
-            {
-                logs.Select(0, 200000);
-                logs.ReadOnly = false;
-                logs.SelectedText = "";
-                logs.ReadOnly = true;
-            }
-            logs.SelectionStart = logs.TextLength;
-            logs.SelectionLength = 0;
-            logs.SelectionColor = Problem.IsMatch(line) ? Color.Tomato
-                : source == "LIVEKIT" ? Color.SkyBlue : source == "SERVER" ? Color.PaleGreen : Color.Gainsboro;
-            logs.AppendText(DateTime.Now.ToString("HH:mm:ss") + " [" + source + "] " + line + Environment.NewLine);
-            logs.SelectionStart = logs.TextLength;
-            logs.ScrollToCaret();
+            using (Graphics g = CreateGraphics()) return (int)Math.Round(value * g.DpiX / 96f);
         }
 
-        // ---------- /admin API: the server is the only reader and writer of its data ----------
-
-        string AdminKey()
+        /// <summary>Columns are "Title:weight"; a title ending in * is a button column.</summary>
+        DataGridView MakeGrid(params string[] columns)
         {
-            try
+            DataGridView g = new DataGridView();
+            typeof(Control).GetProperty("DoubleBuffered", BindingFlags.NonPublic | BindingFlags.Instance).SetValue(g, true, null);
+            g.Dock = DockStyle.Fill;
+            g.BackgroundColor = Theme.Surface;
+            g.GridColor = Theme.Border;
+            g.BorderStyle = BorderStyle.None;
+            g.CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal;
+            g.ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None;
+            g.EnableHeadersVisualStyles = false;
+            g.RowHeadersVisible = false;
+            g.AllowUserToAddRows = g.AllowUserToDeleteRows = g.AllowUserToResizeRows = false;
+            g.ReadOnly = true;
+            g.MultiSelect = false;
+            g.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+            g.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
+            g.RowTemplate.Height = Px(34);
+            g.ColumnHeadersHeight = Px(36);
+            g.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
+            g.DefaultCellStyle.BackColor = Theme.Surface;
+            g.DefaultCellStyle.ForeColor = Theme.Text;
+            g.DefaultCellStyle.SelectionBackColor = Theme.Selection;
+            g.DefaultCellStyle.SelectionForeColor = Theme.Text;
+            g.DefaultCellStyle.Padding = new Padding(Px(4), 0, Px(4), 0);
+            g.ColumnHeadersDefaultCellStyle.BackColor = Theme.Window;
+            g.ColumnHeadersDefaultCellStyle.ForeColor = Theme.Muted;
+            g.ColumnHeadersDefaultCellStyle.SelectionBackColor = Theme.Window;
+            g.ColumnHeadersDefaultCellStyle.Padding = new Padding(Px(4), 0, Px(4), 0);
+            foreach (string spec in columns)
             {
-                string file = Path.Combine(serverDir, "admin.key");
-                string key = File.Exists(file) ? File.ReadAllText(file).Trim() : "";
-                if (key.Length > 0) return key;
-            }
-            catch (Exception ex) { AppendLog("SYSTEM", "ERROR: could not read admin.key: " + ex.Message); }
-            return DefaultAdminKey;
-        }
-
-        static Dictionary<string, object> Parse(string json)
-        {
-            return new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
-        }
-
-        static string ErrorText(Exception error)
-        {
-            WebException web = error as WebException;
-            if (web != null && web.Response != null)
-            {
-                try
+                string[] parts = spec.Split(':');
+                DataGridViewColumn column;
+                if (parts[0].EndsWith("*"))
                 {
-                    using (StreamReader reader = new StreamReader(web.Response.GetResponseStream()))
-                        return Convert.ToString(Parse(reader.ReadToEnd())["error"]);
+                    DataGridViewButtonColumn button = new DataGridViewButtonColumn();
+                    button.FlatStyle = FlatStyle.Flat;
+                    button.DefaultCellStyle.BackColor = button.DefaultCellStyle.SelectionBackColor = Theme.Border;
+                    column = button;
                 }
-                catch (Exception) { }
+                else column = new DataGridViewTextBoxColumn();
+                column.HeaderText = parts[0].TrimEnd('*');
+                column.FillWeight = int.Parse(parts[1]);
+                column.MinimumWidth = Px(50);
+                column.SortMode = DataGridViewColumnSortMode.NotSortable;
+                g.Columns.Add(column);
             }
-            return error.Message;
+            Theme.DarkScrollbars(g);
+            return g;
         }
 
-        void Api(string method, string path, object body, Action<Dictionary<string, object>> done, Action<string> failed)
+        Control ConnectionBar()
         {
-            WebClient web = new WebClient();
-            web.Proxy = null;
-            web.Encoding = Encoding.UTF8;
-            web.Headers["x-admin-key"] = AdminKey();
-            Action<Exception, Func<string>> finish = delegate(Exception error, Func<string> result)
+            cmbTarget = new ComboBox();
+            cmbTarget.Width = 270;
+            cmbTarget.FlatStyle = FlatStyle.Flat;
+            cmbTarget.BackColor = Theme.Window;
+            cmbTarget.ForeColor = Theme.Text;
+            cmbTarget.Margin = new Padding(0, 5, 16, 8);
+            cmbTarget.Items.AddRange(new object[] { RemotePreset, LocalPreset });
+
+            txtKey = Theme.TextBox(210);
+            txtKey.UseSystemPasswordChar = true;
+            txtKey.Margin = new Padding(0, 5, 6, 8);
+            btnShow = Theme.Button("Show", Theme.Border, delegate
             {
-                web.Dispose();
-                if (IsDisposed) return;
-                try
-                {
-                    if (error != null) failed(ErrorText(error));
-                    else done(Parse(result()));
-                }
-                catch (Exception ex) { failed(ex.Message); }
+                txtKey.UseSystemPasswordChar = !txtKey.UseSystemPasswordChar;
+                btnShow.Text = txtKey.UseSystemPasswordChar ? "Show" : "Hide";
+            });
+
+            badge = Theme.Label("", Color.White);
+            badge.Padding = new Padding(10, 6, 10, 6);
+            badge.Margin = new Padding(8, 1, 0, 8);
+
+            FlowLayoutPanel row = Theme.Row(
+                Theme.Label("Target", Theme.Muted), cmbTarget,
+                Theme.Label("Admin Key", Theme.Muted), txtKey, btnShow,
+                Theme.Button("Connect / Refresh", Theme.Blue, delegate { Connect(true); }),
+                Theme.Button("Web Admin", Theme.Border, OpenWebAdmin),
+                badge);
+            row.BackColor = Theme.Surface;
+            row.Padding = new Padding(16, 12, 16, 4);
+
+            cmbTarget.TextChanged += delegate { if (config != null) TargetChanged(); };
+            txtKey.KeyDown += delegate(object s, KeyEventArgs e)
+            {
+                if (e.KeyCode != Keys.Enter) return;
+                e.SuppressKeyPress = true;
+                Connect(true);
             };
-            Uri uri = new Uri(LocalUrl + path);
-            if (method == "GET")
+            return row;
+        }
+
+        Control UsersTab()
+        {
+            gridUsers = MakeGrid("Account ID:90", "Callsign:110", "Tier:90", "Seats (X/Y):60", "Expiry / Perpetual:90", "Escrow:70", "Quota:100");
+            txtSearch = Theme.TextBox(280);
+            userCount = Theme.Label("", Theme.Muted);
+            Panel list = Theme.Card(gridUsers, Theme.Row(Theme.Label("Search", Theme.Muted), txtSearch, userCount));
+            txtSearch.TextChanged += delegate { ShowUsers(); };
+            gridUsers.SelectionChanged += delegate { if (!filling) SelectUser(SelectedKey(gridUsers)); };
+
+            insName = Theme.Heading("");
+            insName.Font = new Font("Segoe UI Semibold", 14F);
+            insName.MaximumSize = new Size(340, 0);
+            insInfo = Theme.Label("", Theme.Muted);
+            insInfo.MaximumSize = new Size(340, 0);
+
+            btnFree = Theme.Button("T1 FREE", Theme.Red, delegate { SetTier("FREE"); });
+            btnPro = Theme.Button("T2 PRO", Theme.Blue, delegate { SetTier("MONTHLY"); });
+            btnLifetime = Theme.Button("T3 LIFETIME", Theme.Green, delegate { SetTier("LIFETIME"); });
+            btnSeatDown = Theme.Button("-", Theme.Border, delegate { ChangeSeats(-1); });
+            btnSeatUp = Theme.Button("+", Theme.Border, delegate { ChangeSeats(1); });
+            btnSeatDown.MinimumSize = btnSeatUp.MinimumSize = new Size(40, 34);
+            lblSeats = Theme.Heading("-");
+            lblSeats.Margin = new Padding(4, 7, 12, 8);
+
+            btnEscrow = Theme.Button("Approve Escrow", Theme.Amber, delegate { UserAction("POST", "/approve-escrow", "Approve escrow", "Release the Perpetual Escrow Key of {0}? It works offline forever."); });
+            btnCopyEscrow = Theme.Button("Copy Key", Theme.Border, delegate { CopyText(txtEscrow.Text, "Escrow key of " + selectedUser + " copied to the clipboard."); });
+            txtEscrow = Theme.TextBox(340);
+            txtEscrow.ReadOnly = true;
+            txtEscrow.Multiline = true;
+            txtEscrow.WordWrap = true;
+            txtEscrow.Height = 58;
+            txtEscrow.Font = new Font("Consolas", 8.5F);
+            txtEscrow.TextChanged += delegate { UpdateActions(); };
+
+            btnExtend = Theme.Button("+30d", Theme.Blue, delegate { UserAction("POST", "/extend", "Add 30 days", null); });
+            btnQuota = Theme.Button("Reset Quota", Theme.Border, delegate { UserAction("POST", "/wan-reset", "Reset quota", null); });
+            btnDevices = Theme.Button("Clear Devices", Theme.Border, delegate { UserAction("POST", "/clear-devices", "Clear devices", "Sign out every device of {0}?"); });
+            btnDelete = Theme.Button("Delete User", Theme.Red, delegate { UserAction("DELETE", "", "Delete user", "Delete {0}? This cannot be undone."); });
+
+            txtUser = Theme.TextBox(340);
+            txtPass = Theme.TextBox(340);
+            txtPass.UseSystemPasswordChar = true;
+            btnSaveUser = Theme.Button("Add / Update User", Theme.Green, SaveUser);
+
+            FlowLayoutPanel inspector = new FlowLayoutPanel();
+            inspector.Dock = DockStyle.Fill;
+            inspector.FlowDirection = FlowDirection.TopDown;
+            inspector.WrapContents = false;
+            inspector.AutoScroll = true;
+            Theme.DarkScrollbars(inspector);
+            inspector.Controls.AddRange(new Control[] {
+                insName, insInfo,
+                Section("Tier"), Group(btnFree, btnPro, btnLifetime),
+                Section("Seats (1-8)"), Group(btnSeatDown, lblSeats, btnSeatUp),
+                Section("Perpetual Escrow Key"), txtEscrow, Group(btnEscrow, btnCopyEscrow),
+                Section("Account"), Group(btnExtend, btnQuota, btnDevices, btnDelete),
+                Section("Add / Update User"),
+                Theme.Label("Username", Theme.Muted), txtUser,
+                Theme.Label("Password / new PIN", Theme.Muted), txtPass,
+                btnSaveUser });
+
+            return Columns(list, Theme.Card(inspector), 420);
+        }
+
+        static Label Section(string text)
+        {
+            Label l = Theme.Heading(text);
+            l.Margin = new Padding(0, 14, 0, 6);
+            return l;
+        }
+
+        static FlowLayoutPanel Group(params Control[] items)
+        {
+            FlowLayoutPanel p = Theme.Row(items);
+            p.Dock = DockStyle.None;
+            p.MaximumSize = new Size(350, 0);
+            return p;
+        }
+
+        static TableLayoutPanel Columns(Control left, Control right, int rightWidth)
+        {
+            TableLayoutPanel t = new TableLayoutPanel();
+            t.Dock = DockStyle.Fill;
+            t.ColumnCount = 2;
+            t.RowCount = 1;
+            t.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            t.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, rightWidth));
+            t.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            t.Controls.Add(left, 0, 0);
+            t.Controls.Add(right, 1, 0);
+            return t;
+        }
+
+        Control VouchersTab()
+        {
+            cmbPlan = new ComboBox();
+            cmbPlan.DropDownStyle = ComboBoxStyle.DropDownList;
+            cmbPlan.FlatStyle = FlatStyle.Flat;
+            cmbPlan.BackColor = Theme.Window;
+            cmbPlan.ForeColor = Theme.Text;
+            cmbPlan.Items.AddRange(new object[] { "T2 PRO", "T3 LIFETIME" });
+            cmbPlan.SelectedIndex = 0;
+            cmbPlan.Margin = new Padding(0, 5, 16, 8);
+            numCodes = new NumericUpDown();
+            numCodes.Minimum = 1;
+            numCodes.Maximum = 50;
+            numCodes.Width = 70;
+            numCodes.BackColor = Theme.Window;
+            numCodes.ForeColor = Theme.Text;
+            numCodes.BorderStyle = BorderStyle.FixedSingle;
+            numCodes.Margin = new Padding(0, 5, 16, 8);
+            btnGenerate = Theme.Button("Generate", Theme.Green, Generate);
+
+            txtCodes = Theme.TextBox(300);
+            txtCodes.Dock = DockStyle.Fill;
+            txtCodes.ReadOnly = true;
+            txtCodes.Multiline = true;
+            txtCodes.ScrollBars = ScrollBars.Vertical;
+            txtCodes.Font = new Font("Consolas", 11F);
+            Theme.DarkScrollbars(txtCodes);
+
+            gridVouchers = MakeGrid("Unused Code:180", "Tier:110", "Created:100", "Copy*:90");
+            gridVouchers.CellContentClick += delegate(object s, DataGridViewCellEventArgs e)
             {
-                web.DownloadStringCompleted += delegate(object s, DownloadStringCompletedEventArgs e) { finish(e.Error, delegate { return e.Result; }); };
-                web.DownloadStringAsync(uri);
+                if (e.RowIndex < 0 || e.ColumnIndex != 3) return;
+                string code = ((string[])gridVouchers.Rows[e.RowIndex].Tag)[0];
+                CopyText(code, code + " copied to the clipboard.");
+            };
+
+            Panel list = Theme.Card(gridVouchers,
+                Theme.Row(Theme.Label("Tier", Theme.Muted), cmbPlan, Theme.Label("Quantity", Theme.Muted), numCodes, btnGenerate));
+            return Columns(list, Theme.Card(txtCodes, Theme.Row(Theme.Heading("Just generated"))), 320);
+        }
+
+        Control RevocationsTab()
+        {
+            gridRevoked = MakeGrid("Account ID:90", "Account Hash:90", "Revoked:80", "Status:200", "Action*:100");
+            btnUnrevoke = Theme.Button("Remove from List", Theme.Red, delegate { RemoveRevoked(SelectedKey(gridRevoked)); });
+            gridRevoked.SelectionChanged += delegate { if (!filling) UpdateActions(); };
+            gridRevoked.CellContentClick += delegate(object s, DataGridViewCellEventArgs e)
+            {
+                if (live && e.RowIndex >= 0 && e.ColumnIndex == 4) RemoveRevoked(((string[])gridRevoked.Rows[e.RowIndex].Tag)[0]);
+            };
+            return Theme.Card(gridRevoked, Theme.Row(btnUnrevoke));
+        }
+
+        Control ChannelsTab()
+        {
+            gridRooms = MakeGrid("Channel:110", "Type:80", "PIN:50", "Users:50", "Connected Participants:220");
+            txtChan = Theme.TextBox(180);
+            txtPin = Theme.TextBox(110);
+            btnSaveChannel = Theme.Button("Add / Update", Theme.Green, SaveChannel);
+            btnDeleteChannel = Theme.Button("Remove Channel", Theme.Red, DeleteChannel);
+            btnCloseRoom = Theme.Button("Reset Room", Theme.Amber, CloseRoom);
+            lblRooms = Theme.Label("", Theme.Muted);
+            txtChan.TextChanged += delegate { UpdateActions(); };
+            gridRooms.SelectionChanged += delegate
+            {
+                string name = filling ? null : SelectedKey(gridRooms);
+                if (name == null) return;
+                txtChan.Text = name;
+                txtPin.Text = "";
+            };
+            Panel rooms = Theme.Card(gridRooms,
+                Theme.Row(Theme.Label("Channel", Theme.Muted), txtChan, Theme.Label("PIN (blank = open)", Theme.Muted), txtPin,
+                    btnSaveChannel, btnDeleteChannel, btnCloseRoom),
+                Theme.Row(lblRooms));
+
+            lblService1 = Theme.Label("", Theme.Muted);
+            lblService2 = Theme.Label("", Theme.Muted);
+            lblService1.MinimumSize = lblService2.MinimumSize = new Size(380, 0);
+            localControls = Theme.Row(
+                Theme.Button("Start All", Theme.Green, delegate { liveKit.Start(); server.Start(); }),
+                Theme.Button("Stop All", Theme.Red, delegate { server.Stop(); liveKit.Stop(); }),
+                Theme.Button("Restart All", Theme.Amber, delegate { server.Stop(); liveKit.Restart(); server.Start(); }));
+            localControls.Controls.AddRange(new Control[] {
+                lblService1,
+                Theme.Button("Start", Theme.Border, liveKit.Start),
+                Theme.Button("Stop", Theme.Border, liveKit.Stop),
+                Theme.Button("Restart", Theme.Border, liveKit.Restart),
+                lblService2,
+                Theme.Button("Start", Theme.Border, server.Start),
+                Theme.Button("Stop", Theme.Border, server.Stop),
+                Theme.Button("Restart", Theme.Border, server.Restart) });
+            localControls.SetFlowBreak(localControls.Controls[2], true);
+            localControls.SetFlowBreak(localControls.Controls[3], true);
+            localControls.SetFlowBreak(localControls.Controls[6], true);
+            localControls.SetFlowBreak(localControls.Controls[7], true);
+            lblLocalNote = Theme.Label("", Theme.Muted);
+
+            logs = new RichTextBox();
+            logs.Dock = DockStyle.Fill;
+            logs.ReadOnly = true;
+            logs.WordWrap = false;
+            logs.BackColor = Theme.Window;
+            logs.ForeColor = Theme.Text;
+            logs.Font = new Font("Consolas", 9F);
+            logs.BorderStyle = BorderStyle.None;
+            Theme.DarkScrollbars(logs);
+            chkVerbose = new CheckBox();
+            chkVerbose.Text = "Show Raw Logs";
+            chkVerbose.AutoSize = true;
+            chkVerbose.ForeColor = Theme.Muted;
+            chkVerbose.Margin = new Padding(8, 8, 12, 8);
+            lblLocalNote.MaximumSize = new Size(380, 0);
+            Panel controls = new Panel();
+            controls.Dock = DockStyle.Left;
+            controls.Width = 400;
+            controls.AutoScroll = true;
+            Theme.DarkScrollbars(controls);
+            controls.Controls.Add(localControls);
+            controls.Controls.Add(Theme.Row(lblLocalNote));
+            Panel output = new Panel();
+            output.Dock = DockStyle.Fill;
+            output.Controls.Add(logs);
+            output.Controls.Add(controls);
+            Panel local = Theme.Card(output,
+                Theme.Row(Theme.Heading("Local Server & Log"), chkVerbose, Theme.Button("Clear", Theme.Border, delegate { logs.Clear(); })));
+
+            TableLayoutPanel t = new TableLayoutPanel();
+            t.Dock = DockStyle.Fill;
+            t.ColumnCount = 1;
+            t.RowCount = 2;
+            t.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            t.RowStyles.Add(new RowStyle(SizeType.Percent, 39));
+            t.RowStyles.Add(new RowStyle(SizeType.Percent, 61));
+            t.Controls.Add(rooms, 0, 0);
+            t.Controls.Add(local, 0, 1);
+            return t;
+        }
+
+        void ShowTab(int index)
+        {
+            for (int i = 0; i < tabPages.Count; i++)
+            {
+                tabPages[i].Visible = i == index;
+                tabButtons[i].BackColor = i == index ? Theme.Blue : Theme.Surface;
+                tabButtons[i].ForeColor = i == index ? Color.White : Theme.Muted;
             }
-            else
+        }
+
+        void BuildUi()
+        {
+            SuspendLayout();
+            // Everything below is laid out for 96 DPI; ResumeLayout scales it to the real one.
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
+            Text = "ProxNode Server Manager";
+            Font = new Font("Segoe UI", 9.5F);
+            BackColor = Theme.Window;
+            ForeColor = Theme.Text;
+            ClientSize = new Size(1320, 840);
+            StartPosition = FormStartPosition.CenterScreen;
+            Theme.DarkTitleBar(this);
+
+            Control top = ConnectionBar();
+            string[] titles = { "Users && Seats", "Vouchers", "Revocations", "Channels, Rooms && Local Log" };
+            Control[] pages = { UsersTab(), VouchersTab(), RevocationsTab(), ChannelsTab() };
+
+            FlowLayoutPanel nav = Theme.Row();
+            nav.Padding = new Padding(16, 12, 16, 0);
+            Panel content = new Panel();
+            content.Dock = DockStyle.Fill;
+            content.Padding = new Padding(10, 0, 10, 4);
+            for (int i = 0; i < titles.Length; i++)
             {
-                web.Headers[HttpRequestHeader.ContentType] = "application/json";
-                web.UploadStringCompleted += delegate(object s, UploadStringCompletedEventArgs e) { finish(e.Error, delegate { return e.Result; }); };
-                web.UploadStringAsync(uri, method, body == null ? "" : new JavaScriptSerializer().Serialize(body));
+                int index = i;
+                Button tab = Theme.Button(titles[i], Theme.Surface, delegate { ShowTab(index); });
+                tabButtons.Add(tab);
+                nav.Controls.Add(tab);
+                pages[i].Dock = DockStyle.Fill;
+                tabPages.Add(pages[i]);
+                content.Controls.Add(pages[i]);
             }
+
+            status = new Label();
+            status.Dock = DockStyle.Bottom;
+            status.Height = 30;
+            status.AutoEllipsis = true;
+            status.UseMnemonic = false;
+            status.TextAlign = ContentAlignment.MiddleLeft;
+            status.Padding = new Padding(16, 0, 16, 0);
+            status.BackColor = Theme.Surface;
+            status.ForeColor = Theme.Muted;
+
+            // Docking runs from the last control added to the first.
+            Controls.Add(content);
+            Controls.Add(nav);
+            Controls.Add(top);
+            Controls.Add(status);
+            ShowTab(0);
+            UpdateServiceLabels();
+            ResumeLayout(false);
+            PerformLayout();
+
+            // Never larger than the screen, e.g. 1920x1080 at 150 %.
+            Rectangle screen = Screen.PrimaryScreen.WorkingArea;
+            MinimumSize = new Size(Math.Min(Px(1180), screen.Width), Math.Min(Px(760), screen.Height));
+            if (Width > screen.Width || Height > screen.Height) WindowState = FormWindowState.Maximized;
         }
 
-        // Also works for a server this window did not start.
-        void RefreshState()
-        {
-            if (fetching) return;
-            fetching = true;
-            int asOf = edits;
-            Api("GET", "/admin/api/state", null,
-                delegate(Dictionary<string, object> state)
-                {
-                    fetching = false;
-                    if (asOf != edits) { RefreshState(); return; }
-                    ShowState(state);
-                },
-                delegate(string error)
-                {
-                    fetching = false;
-                    lvRooms.Items.Clear();
-                    lvUsers.Items.Clear();
-                    lvVouchers.Items.Clear();
-                    lvRevoked.Items.Clear();
-                    lblRooms.Text = "Waiting for server (" + error + ")";
-                });
-        }
-
-        void Edit(string method, string path, object body, string what, Action<Dictionary<string, object>> done)
-        {
-            edits++;
-            Api(method, path, body,
-                delegate(Dictionary<string, object> reply)
-                {
-                    edits++;
-                    AppendLog("SYSTEM", what);
-                    if (done != null) done(reply);
-                    RefreshState();
-                },
-                delegate(string error)
-                {
-                    AppendLog("SYSTEM", "ERROR: " + what + " failed: " + error);
-                    Warn(what + " failed: " + error);
-                });
-        }
-
-        static string PlanLabel(object plan)
-        {
-            string p = Convert.ToString(plan);
-            return p == "FREE" ? "T1 FREE" : p == "MONTHLY" ? "T2 PRO" : "T3 LIFETIME";
-        }
-
-        static string Date(object ms)
-        {
-            long value = Convert.ToInt64(ms);
-            return value <= 0 ? "" : new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(value).ToLocalTime().ToString("yyyy-MM-dd");
-        }
-
-        static IEnumerable<Dictionary<string, object>> Records(Dictionary<string, object> state, string name)
-        {
-            return ((ArrayList)state[name]).Cast<Dictionary<string, object>>();
-        }
-
-        /// <summary>Replaces the rows only when something changed, keeping the selection and scroll position.</summary>
-        void Fill(ListView list, List<ListViewItem> items)
-        {
-            Func<ListViewItem, string> text = i => string.Join("\t", i.SubItems.Cast<ListViewItem.ListViewSubItem>().Select(c => c.Text).ToArray());
-            if (list.Items.Cast<ListViewItem>().Select(text).SequenceEqual(items.Select(text))) return;
-            string selected = list.SelectedItems.Count > 0 ? list.SelectedItems[0].Name : null;
-            int top = list.IsHandleCreated && list.TopItem != null ? list.TopItem.Index : 0;
-            filling = true;
-            list.BeginUpdate();
-            list.Items.Clear();
-            list.Items.AddRange(items.ToArray());
-            foreach (ListViewItem item in items) item.Selected = item.Name == selected;
-            list.EndUpdate();
-            if (top > 0 && items.Count > 0 && list.IsHandleCreated) list.TopItem = items[Math.Min(top, items.Count - 1)];
-            filling = false;
-        }
-
-        static ListViewItem MakeItem(string key, params string[] cells)
-        {
-            ListViewItem item = new ListViewItem(cells);
-            item.Name = key;
-            item.Tag = key;
-            return item;
-        }
-
-        void ShowState(Dictionary<string, object> state)
-        {
-            freeMinutes = Convert.ToInt32(state["freeWanMinutes"]);
-
-            List<ListViewItem> rooms = Records(state, "rooms").Select(r =>
-            {
-                string people = string.Join(", ", ((ArrayList)r["participants"]).Cast<object>().Select(o => Convert.ToString(o)).ToArray());
-                string name = Convert.ToString(r["name"]);
-                return MakeItem(name, name,
-                    Convert.ToBoolean(r["permanent"]) ? "Always-Active" : "Temporary",
-                    Convert.ToBoolean(r["hasPin"]) ? "PIN" : "Open",
-                    Convert.ToString(r["numParticipants"]),
-                    people.Length > 0 ? people : "(empty)");
-            }).ToList();
-            Fill(lvRooms, rooms);
-
-            escrowKeys.Clear();
-            seatCounts.Clear();
-            Fill(lvUsers, Records(state, "users").Select(u =>
-            {
-                string name = Convert.ToString(u["username"]);
-                string id = Convert.ToString(u["accountId"]);
-                string plan = Convert.ToString(u["planType"]);
-                int used = (int)(Convert.ToDouble(u["wanUsedSec"]) / 60);
-                string quota = Convert.ToString(u["tier"]) == "free"
-                    ? used + "m of " + freeMinutes + "m (" + Math.Max(0, freeMinutes - used) + "m left)"
-                    : "Unlimited" + (used > 0 ? " (" + used + "m used)" : "");
-                bool released = u.ContainsKey("escrowReleased") && Convert.ToBoolean(u["escrowReleased"]);
-                if (released) escrowKeys[name] = Convert.ToString(u["escrowKey"]);
-                seatCounts[name] = Convert.ToInt32(u["maxDevices"]);
-                return MakeItem(name,
-                    id.Length > 0 ? id : "-",
-                    name,
-                    u.ContainsKey("callsign") ? Convert.ToString(u["callsign"]) : "",
-                    PlanLabel(plan),
-                    id.Length > 0 ? u["devices"] + "/" + u["maxDevices"] : "-",
-                    plan == "MONTHLY" ? Date(u["tierExpiresAt"]) : plan == "LIFETIME" ? "Never" : "-",
-                    quota,
-                    Convert.ToBoolean(u["online"]) ? "Yes" : "",
-                    plan != "LIFETIME" ? "-" : released ? "Released" : "HELD");
-            }).ToList());
-
-            // A server from before this version sends no list.
-            if (state.ContainsKey("revoked"))
-                Fill(lvRevoked, Records(state, "revoked").Select(r =>
-                {
-                    string id = Convert.ToString(r["accountId"]);
-                    return MakeItem(id, id, Convert.ToString(r["accountHash"]), Date(r["revokedAt"]),
-                        "Reset Confirmed (" + r["confirmed"] + "/" + r["total"] + " devices)");
-                }).ToList());
-
-            Fill(lvVouchers, Records(state, "vouchers").Select(v =>
-                MakeItem(Convert.ToString(v["code"]), Convert.ToString(v["code"]), PlanLabel(v["plan"]), Date(v["createdAt"]))).ToList());
-
-            lblRooms.Text = "Updated " + DateTime.Now.ToString("HH:mm:ss") + "  |  " + rooms.Count + " channels  |  " +
-                state["activeSessions"] + " sessions  |  uptime " + Convert.ToInt64(state["uptimeSeconds"]) / 60 + "m";
-        }
-
-        static string Esc(string segment) { return Uri.EscapeDataString(segment); }
-
-        string SelectedUser()
-        {
-            if (lvUsers.SelectedItems.Count > 0) return (string)lvUsers.SelectedItems[0].Tag;
-            Warn("Select a user in the list first.");
-            return null;
-        }
-
-        void UserAction(string method, string action, string confirm)
-        {
-            string name = SelectedUser();
-            if (name == null || (confirm != null && !Confirm(string.Format(confirm, name)))) return;
-            string what = action.Length == 0 ? "Remove " + name : action.Substring(1) + " for " + name;
-            Edit(method, "/admin/api/users/" + Esc(name) + action, null, what, null);
-        }
-
-        void SetTier(string plan)
-        {
-            string name = SelectedUser();
-            if (name == null) return;
-            Dictionary<string, object> body = new Dictionary<string, object>();
-            body["planType"] = plan;
-            Edit("POST", "/admin/api/users/" + Esc(name) + "/tier", body, "Set " + name + " to " + PlanLabel(plan), null);
-        }
-
-        void ChangeSeats(int step)
-        {
-            string name = SelectedUser();
-            if (name == null || !seatCounts.ContainsKey(name)) return;
-            int seats = Math.Max(1, Math.Min(8, seatCounts[name] + step));
-            if (seats == seatCounts[name]) return;
-            Dictionary<string, object> body = new Dictionary<string, object>();
-            body["seats"] = seats;
-            Edit("POST", "/admin/api/users/" + Esc(name) + "/seats", body, "Set " + name + " to " + seats + " seat(s)", null);
-        }
-
-        void CopyEscrowKey()
-        {
-            string name = SelectedUser();
-            if (name == null) return;
-            if (!escrowKeys.ContainsKey(name)) { Warn("No released escrow key for " + name + "."); return; }
-            CopyText(escrowKeys[name]);
-            AppendLog("SYSTEM", "Escrow key of " + name + " copied to the clipboard.");
-        }
-
-        void RemoveRevoked()
-        {
-            if (lvRevoked.SelectedItems.Count == 0) { Warn("Select an account in the list first."); return; }
-            string id = lvRevoked.SelectedItems[0].Text;
-            if (!Confirm("Remove " + id + " from the revocation list? Phones that have not heard it keep their key.")) return;
-            Edit("DELETE", "/admin/api/revocations/" + Esc(id), null, "Remove " + id + " from the revocation list", null);
-        }
-
-        void SaveUser()
-        {
-            Dictionary<string, object> body = new Dictionary<string, object>();
-            body["username"] = txtUser.Text.Trim();
-            body["password"] = txtPass.Text.Trim();
-            Edit("POST", "/admin/api/users", body, "Save user " + txtUser.Text.Trim(), delegate { txtPass.Text = ""; });
-        }
-
-        void SaveChannel()
-        {
-            Dictionary<string, object> body = new Dictionary<string, object>();
-            body["name"] = txtChan.Text.Trim();
-            body["pin"] = txtPin.Text.Trim();
-            Edit("POST", "/admin/api/channels", body, "Save channel " + txtChan.Text.Trim(), null);
-        }
-
-        void DeleteChannel()
-        {
-            string name = txtChan.Text.Trim();
-            if (name.Length == 0 || !Confirm("Delete channel '" + name + "'?")) return;
-            Edit("DELETE", "/admin/api/channels/" + Esc(name), null, "Delete channel " + name, null);
-        }
-
-        void CloseRoom()
-        {
-            string name = txtChan.Text.Trim();
-            if (name.Length == 0 || !Confirm("Disconnect everyone in '" + name + "'?")) return;
-            Edit("POST", "/admin/api/rooms/" + Esc(name) + "/close", null, "Reset room " + name, null);
-        }
-
-        void Generate()
-        {
-            Dictionary<string, object> body = new Dictionary<string, object>();
-            body["plan"] = cmbPlan.SelectedIndex == 0 ? "MONTHLY" : "LIFETIME";
-            body["count"] = (int)numCodes.Value;
-            Edit("POST", "/admin/api/vouchers", body, "Generate " + numCodes.Value + " " + cmbPlan.Text + " voucher(s)",
-                delegate(Dictionary<string, object> reply)
-                {
-                    string[] codes = ((ArrayList)reply["codes"]).Cast<object>().Select(o => Convert.ToString(o)).ToArray();
-                    CopyText(string.Join(Environment.NewLine, codes));
-                    MessageBox.Show(this, string.Join(Environment.NewLine, codes) + Environment.NewLine + Environment.NewLine + "Copied to the clipboard.", Text);
-                });
-        }
-
-        void CopyCode()
-        {
-            if (lvVouchers.SelectedItems.Count > 0) CopyText(lvVouchers.SelectedItems[0].Text);
-        }
-
-        void CopyText(string text)
-        {
-            try { Clipboard.SetText(text); }
-            catch (Exception ex) { AppendLog("SYSTEM", "ERROR: could not copy: " + ex.Message); }
-        }
-
-        void Warn(string message)
-        {
-            MessageBox.Show(this, message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-        }
-
-        bool Confirm(string message)
-        {
-            return MessageBox.Show(this, message, Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes;
-        }
+        [DllImport("user32.dll")]
+        static extern bool SetProcessDPIAware();
 
         [STAThread]
         static void Main()
@@ -901,6 +1535,9 @@ namespace ProxNodeServerManager
                     MessageBox.Show("ProxNode Server Manager is already running.", "ProxNode Server Manager");
                     return;
                 }
+                SetProcessDPIAware();
+                // .NET 4.x does not offer TLS 1.2 by default on every machine; 3072 is Tls12.
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | (SecurityProtocolType)3072;
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 Application.Run(new MainForm());
