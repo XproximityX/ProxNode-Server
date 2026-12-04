@@ -10,3 +10,6 @@ lease.secret
 admin.key
 vouchers.json
 payments.json
+
+# Shipped prebuilt so auto-deploy delivers it
+!ProxNodeServerManager.exe
