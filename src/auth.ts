@@ -7,6 +7,7 @@ import {
   deviceKey,
   hashPin,
   hashRecoveryKey,
+  leasePublicKey,
   newAccountId,
   newRecoveryKey,
   safeEqual,
@@ -14,6 +15,7 @@ import {
   verifyPin,
   verifyRecoveryKey,
 } from './accounts';
+import { BillingError, findUser, redeemVoucher } from './billing';
 import { UserRecord, loadUsers, planOf, todayUTC, updateUsers } from './store';
 
 const FAIL_LIMIT = 10;
@@ -52,11 +54,6 @@ function failed(key: string, message: string): never {
   throw new AuthError(401, message);
 }
 
-/** By PX-XXXXXX, or by username so that users.txt accounts can sign in. */
-function findUser(users: Map<string, UserRecord>, id: string): UserRecord | undefined {
-  const wanted = id.trim().toLowerCase();
-  return users.get(wanted) ?? Array.from(users.values()).find((u) => u.account?.accountId.toLowerCase() === wanted);
-}
 
 function uniqueAccountId(users: Map<string, UserRecord>): string {
   let id = newAccountId();
@@ -88,6 +85,7 @@ function handle(fn: (req: Request) => object) {
       res.json(fn(req));
     } catch (err) {
       if (err instanceof AuthError) return res.status(err.status).json({ error: err.message, code: err.code });
+      if (err instanceof BillingError) return res.status(err.status).json({ error: err.message });
       console.error('Auth request failed:', err);
       res.status(500).json({ error: 'Server error. Try again.' });
     }
@@ -213,6 +211,44 @@ export function registerAuthRoutes(app: express.Express, deps: AuthDeps) {
     });
     if (!recovered) throw new AuthError(401, 'Wrong account ID or recovery key');
     return reply(deps, recovered, deviceId);
+  }));
+
+  app.get('/auth/public-key', (_req, res) => res.json({ alg: 'Ed25519', publicKey: leasePublicKey() }));
+
+  /**
+   * Upgrades the account the code is spent on. The lease holds the PIN hash, so it goes only to a request that
+   * proves it comes from a device signed in to that account; the web form gets the plan and expiry alone.
+   */
+  app.post('/auth/redeem-voucher', handle((req) => {
+    const id = String(req.body?.accountId ?? '').trim();
+    const code = String(req.body?.code ?? '').trim();
+    if (!id || !code) throw new AuthError(400, 'Account ID and voucher code are required');
+    const key = `voucher|${req.ip ?? 'unknown'}`;
+    checkAttempts(key);
+    let user: UserRecord;
+    try {
+      user = redeemVoucher(id, code);
+    } catch (err) {
+      // Wrong codes and wrong IDs count against the address; an account that is already Lifetime does not.
+      if (err instanceof BillingError && err.status !== 409) {
+        const f = failures.get(key) ?? { count: 0, since: Date.now() };
+        failures.set(key, { ...f, count: f.count + 1 });
+      }
+      throw err;
+    }
+    const account = user.account!;
+    const plan = planOf(user);
+    const deviceId = String(req.body?.deviceId ?? '');
+    const proven =
+      allowedDevices(account, plan).some((d) => d.deviceId === deviceId) &&
+      safeEqual(String(req.body?.deviceKey ?? ''), deviceKey(account, deviceId));
+    return {
+      ok: true,
+      accountId: account.accountId,
+      planType: plan,
+      tierExpiresAt: account.tierExpiresAt,
+      ...(proven ? { lease: signLease(account, plan, deviceId) } : {}),
+    };
   }));
 
   /** New session for a device that is still bound. Never binds, so it cannot push another device out. */

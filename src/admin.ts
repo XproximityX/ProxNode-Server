@@ -14,6 +14,7 @@ import {
   wanUsedToday,
 } from './store';
 import { MAX_DEVICES, MONTHLY_MS, hashPin } from './accounts';
+import { BillingError, applyPlan, createVouchers, isPaidPlan, unusedVouchers } from './billing';
 
 const ADMIN_KEY_PATH = path.resolve(__dirname, '..', 'admin.key');
 const getAdminKey = () =>
@@ -40,10 +41,13 @@ button{background:#2563eb;color:#fff;border:0;border-radius:8px;padding:8px 14px
 .monthly{background:#0d9488}
 .quota{background:#b45309;padding:4px 10px;font-size:12px}
 button:disabled{opacity:.5;cursor:wait}
-.acts{display:flex;gap:6px;flex-shrink:0}
+.acts{display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end}
+.small{padding:4px 10px;font-size:12px;background:#27272a}
+select{background:#18181b;border:1px solid #3f3f46;color:#fff;padding:8px;border-radius:8px}
+#codes{white-space:pre-wrap;font-family:monospace;font-size:14px;user-select:all}
 .meta{color:#a1a1aa;font-size:12px}
 #msg{color:#f87171;font-size:13px;min-height:16px}
-.item{display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid #222}
+.item{display:flex;gap:8px;flex-wrap:wrap;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid #222}
 </style>
 </head>
 <body>
@@ -69,6 +73,16 @@ button:disabled{opacity:.5;cursor:wait}
       <button id="addCBtn">Add</button>
     </div>
     <div id="cl"></div>
+  </div>
+  <div class="card">
+    <h3>Generate Voucher</h3>
+    <div class="row">
+      <select id="vp"><option value="MONTHLY">MONTHLY</option><option value="LIFETIME">LIFETIME</option></select>
+      <input id="vn" type="number" min="1" max="50" value="1" style="max-width:90px"/>
+      <button id="vBtn">Generate</button>
+    </div>
+    <div id="codes"></div>
+    <p class="meta" id="vc"></p>
   </div>
   <div class="card">
     <h3>Users</h3>
@@ -119,6 +133,8 @@ button:disabled{opacity:.5;cursor:wait}
       }).join('');
 
       freeWanMinutes = s.freeWanMinutes;
+      document.getElementById('vc').textContent = 'Unused codes: ' + s.vouchers.length +
+        s.vouchers.slice(0, 10).map(function (v) { return ' | ' + v.code + ' ' + v.plan; }).join('');
       // A click in flight keeps its row as it is: the 5 s refresh must not re-enable a pending button.
       if (busy) return;
       document.getElementById('ul').innerHTML = s.users.map(userRow).join('');
@@ -139,7 +155,10 @@ button:disabled{opacity:.5;cursor:wait}
     return '<div class="item" data-user="' + name + '"><div><b>' + name + '</b> ' +
       (u.online ? '[ONLINE] ' : '') +
       '<span class="meta">' +
-      (u.accountId ? esc(u.accountId) + ' · ' + u.devices + '/' + u.maxDevices + ' devices · ' : '') +
+      (u.accountId ? esc(u.accountId) : 'no account ID') + ' · ' + u.planType + ' · ' +
+      (u.accountId ? u.devices + '/' + u.maxDevices + ' devices · ' : '') +
+      (u.planType === 'MONTHLY' ? 'expires ' + new Date(u.tierExpiresAt).toISOString().slice(0, 10) + ' · ' : '') +
+      (u.planType === 'LIFETIME' ? 'no expiry · ' : '') +
       (isFree
         ? 'WAN ' + used + 'm / ' + freeWanMinutes + 'm (' + Math.max(0, freeWanMinutes - used) + 'm left)'
         : 'WAN unlimited' + (used ? ' (' + used + 'm used today)' : '')) +
@@ -148,6 +167,11 @@ button:disabled{opacity:.5;cursor:wait}
       '" data-action="tier" data-name="' + name + '">' + labels[u.planType] + '</button>' +
       '<button class="quota" title="Set WAN use for today back to 0 (' + freeWanMinutes + ' minutes left)" ' +
       'data-action="quota" data-name="' + name + '">Reset ' + freeWanMinutes + 'm</button>' +
+      (u.accountId
+        ? '<button class="small" data-action="extend" data-name="' + name + '"' + (u.planType === 'LIFETIME' ? ' data-off="1" disabled' : '') + '>+30d</button>' +
+          '<button class="small" data-action="lifetime" data-name="' + name + '"' + (u.planType === 'LIFETIME' ? ' data-off="1" disabled' : '') + '>Set Lifetime</button>' +
+          '<button class="small" data-action="cleardev" data-name="' + name + '">Clear Devices</button>'
+        : '') +
       '<button class="del" data-action="deluser" data-name="' + name + '">Remove</button></div></div>';
   }
 
@@ -163,7 +187,7 @@ button:disabled{opacity:.5;cursor:wait}
       if (d && d.user && row) row.outerHTML = userRow(d.user);
     }).catch(function (e) {
       document.getElementById('msg').textContent = e.message || 'Request failed';
-      Array.prototype.forEach.call(buttons, function (b) { b.disabled = false; });
+      Array.prototype.forEach.call(buttons, function (b) { b.disabled = !!b.dataset.off; });
     }).then(function () {
       busy--;
       return load();
@@ -214,6 +238,18 @@ button:disabled{opacity:.5;cursor:wait}
     });
   });
 
+  document.getElementById('vBtn').addEventListener('click', function () {
+    api('/admin/api/vouchers', {
+      method: 'POST',
+      body: JSON.stringify({ plan: document.getElementById('vp').value, count: Number(document.getElementById('vn').value) })
+    }).then(function (d) {
+      document.getElementById('codes').textContent = d.codes.join(String.fromCharCode(10));
+      return load();
+    }).catch(function (e) {
+      document.getElementById('codes').textContent = e.message || 'Request failed';
+    });
+  });
+
   document.getElementById('cl').addEventListener('click', function (e) {
     var btn = e.target.closest('[data-action]');
     if (!btn) return;
@@ -233,6 +269,12 @@ button:disabled{opacity:.5;cursor:wait}
       userAction(btn, base + '/tier', 'POST');
     } else if (btn.dataset.action === 'quota') {
       userAction(btn, base + '/wan-reset', 'POST');
+    } else if (btn.dataset.action === 'extend') {
+      userAction(btn, base + '/extend', 'POST');
+    } else if (btn.dataset.action === 'lifetime') {
+      userAction(btn, base + '/lifetime', 'POST', 'Give ' + btn.dataset.name + ' Pro Lifetime?');
+    } else if (btn.dataset.action === 'cleardev') {
+      userAction(btn, base + '/clear-devices', 'POST', 'Sign out every device of ' + btn.dataset.name + '?');
     } else if (btn.dataset.action === 'deluser') {
       userAction(btn, base, 'DELETE', 'Remove ' + btn.dataset.name + '?');
     }
@@ -293,6 +335,7 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
       accountId: u.account?.accountId ?? '',
       devices: u.account?.boundDevices.length ?? 0,
       maxDevices: MAX_DEVICES[planOf(u)],
+      tierExpiresAt: u.account?.tierExpiresAt ?? 0,
       wanUsedSec: Math.min(FREE_WAN_SEC, wanUsedToday(u) + (u.tier === 'free' ? deps.wanPendingSec(key) : 0)),
     };
   };
@@ -305,6 +348,7 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
       activeSessions: deps.activeSessions.size,
       freeWanMinutes: FREE_WAN_SEC / 60,
       users: Array.from(loadUsers().values()).map((u) => userView(u, online)),
+      vouchers: unusedVouchers(),
       rooms,
     });
   });
@@ -372,6 +416,40 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
     if (!u) return res.status(404).json({ error: 'Not found' });
     deps.clearWanPending(key);
     return res.json({ ok: true, wanRemainingSec: FREE_WAN_SEC, user: userView(u, onlineUsers()) });
+  });
+
+  const planAction = (action: string, run: (username: string) => UserRecord) =>
+    app.post(`/admin/api/users/:u/${action}`, auth, (req, res) => {
+      try {
+        return res.json({ ok: true, user: userView(run(String(req.params.u ?? '')), onlineUsers()) });
+      } catch (err) {
+        if (err instanceof BillingError) return res.status(err.status).json({ error: err.message });
+        return res.status(500).json({ error: (err as Error).message });
+      }
+    });
+
+  planAction('extend', (name) => applyPlan(name, 'MONTHLY', 30 * 24 * 60 * 60 * 1000));
+  planAction('lifetime', (name) => applyPlan(name, 'LIFETIME'));
+  /** Every bound device is signed out at its next poll and may sign in again. */
+  planAction('clear-devices', (name) => {
+    let cleared: UserRecord | undefined;
+    updateUsers((users) => {
+      const user = users.get(name.toLowerCase());
+      if (!user?.account) return;
+      user.account.boundDevices = [];
+      cleared = user;
+    });
+    if (!cleared) throw new BillingError(404, 'Not found');
+    return cleared;
+  });
+
+  app.post('/admin/api/vouchers', auth, (req, res) => {
+    const plan = req.body?.plan;
+    const count = Number(req.body?.count ?? 1);
+    if (!isPaidPlan(plan) || !Number.isInteger(count) || count < 1 || count > 50) {
+      return res.status(400).json({ error: 'Choose MONTHLY or LIFETIME and 1-50 codes' });
+    }
+    return res.json({ ok: true, codes: createVouchers(plan, count) });
   });
 
   app.delete('/admin/api/users/:u', auth, (req, res) => {

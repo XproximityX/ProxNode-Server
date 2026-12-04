@@ -5,3 +5,8 @@ users.txt
 *.tmp
 accounts.json
 lease.secret
+
+*.pem
+admin.key
+vouchers.json
+payments.json

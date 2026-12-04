@@ -62,8 +62,41 @@ function leaseSecret(): string {
   return secret;
 }
 
+const KEY_PATH = path.resolve(__dirname, '..', 'lease.ed25519.pem');
+let signingKey: crypto.KeyObject | null = null;
+
+/** Created once and kept: its public half is built into the app, so a new key locks every installed app out of Pro. */
+function leaseKey(): crypto.KeyObject {
+  if (signingKey) return signingKey;
+  try {
+    signingKey = crypto.createPrivateKey(fs.readFileSync(KEY_PATH, 'utf8'));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    const pem = crypto.generateKeyPairSync('ed25519').privateKey.export({ type: 'pkcs8', format: 'pem' });
+    fs.writeFileSync(KEY_PATH, pem, { mode: 0o600, flag: 'wx' });
+    signingKey = crypto.createPrivateKey(pem);
+  }
+  return signingKey;
+}
+
+/** Raw 32-byte public key, base64: the last 32 bytes of the SPKI encoding. */
+export const leasePublicKey = () =>
+  crypto.createPublicKey(leaseKey()).export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64');
+
+/** Must match leasePayload in Client src/services/lease.ts. */
+const leasePayload = (l: Omit<Lease, 'sig'>) =>
+  JSON.stringify(['lease-v2', l.accountId, l.callsign, l.pinHash, l.tier, l.planType, l.maxDevices,
+    l.allowedDeviceIds, l.issuedAt, l.renewedAt, l.tierExpiresAt]);
+
 const hmac = (text: string) => crypto.createHmac('sha256', leaseSecret()).update(text).digest('hex');
 const sha256 = (text: string) => crypto.createHash('sha256').update(text, 'utf8').digest('hex');
+
+/** Tells the devices of one account apart on air. Must match deviceTag in Client src/utils/identity.ts. */
+export const deviceTag = (deviceId: string) => sha256(deviceId).slice(0, 4);
+/** LiveKit identity. Usernames cannot contain ':'. */
+export const participantId = (username: string, deviceId?: string) =>
+  deviceId ? `${username}:${deviceTag(deviceId)}` : username;
+export const usernameOf = (identity: string) => identity.replace(/:[0-9a-f]{4}$/i, '');
 
 export function safeEqual(a: string, b: string) {
   const x = Buffer.from(a);
@@ -132,10 +165,11 @@ export function signLease(account: Account, plan: PlanType, deviceId: string): L
     tier: plan === 'FREE' ? ('FREE' as const) : ('PRO' as const),
     planType: plan,
     maxDevices: MAX_DEVICES[plan],
-    allowedDeviceIds: allowed.map((d) => d.deviceId),
+    // In sign-in order, so "Device 1 of 2" stays put.
+    allowedDeviceIds: [...allowed].sort((a, b) => a.boundAt - b.boundAt).map((d) => d.deviceId),
     issuedAt: allowed.find((d) => d.deviceId === deviceId)?.boundAt ?? now,
     renewedAt: now,
     tierExpiresAt: plan === 'FREE' ? 0 : plan === 'MONTHLY' ? account.tierExpiresAt : now + LIFETIME_MS,
   };
-  return { ...body, sig: hmac(`lease|${JSON.stringify(body)}`) };
+  return { ...body, sig: crypto.sign(null, Buffer.from(leasePayload(body), 'utf8'), leaseKey()).toString('base64') };
 }

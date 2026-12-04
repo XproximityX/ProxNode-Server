@@ -16,14 +16,16 @@ import {
   updateUsers,
   wanUsedToday,
 } from './store';
-import { allowedDevices } from './accounts';
+import { allowedDevices, leasePublicKey, participantId, usernameOf } from './accounts';
 import { heartbeatLease } from './auth';
+import { registerUpgradeRoutes } from './upgrade';
 
 const app = express();
 // Behind Caddy: without this every client shares one address and one registration allowance.
 app.set('trust proxy', ['loopback', 'linklocal', 'uniquelocal']);
 app.use(cors());
-app.use(express.json());
+// The raw bytes are kept for webhook signatures.
+app.use(express.json({ verify: (req, _res, buf) => { (req as { rawBody?: Buffer }).rawBody = buf; } }));
 
 const LIVEKIT_URL = 'http://127.0.0.1:7880';
 const API_KEY = 'devkey';
@@ -143,8 +145,8 @@ async function syncRoomsFromLiveKit() {
 
   const mayStay = (identity: string, roomKey: string): boolean => {
     // A blind proxy stands in for an offline pro user and is never charged or counted.
-    if (identity.startsWith(PROXY_PREFIX)) return users.get(identity.slice(PROXY_PREFIX.length))?.tier === 'pro';
-    const user = users.get(identity);
+    if (identity.startsWith(PROXY_PREFIX)) return users.get(usernameOf(identity.slice(PROXY_PREFIX.length)))?.tier === 'pro';
+    const user = users.get(usernameOf(identity));
     if (!user) return false;
     // Alpha and Bravo also end here at 0: free accounts then stay on the BLE mesh.
     return user.tier === 'pro' || (wanRemaining(user) ?? 1) > 0;
@@ -171,12 +173,15 @@ async function syncRoomsFromLiveKit() {
           if (!mayStay(lower, key)) {
             await roomService.removeParticipant(r.name, id).catch(() => {});
           } else if (lower.startsWith(PROXY_PREFIX)) {
-            addName(id.slice(PROXY_PREFIX.length));
+            addName(usernameOf(id.slice(PROXY_PREFIX.length)));
           } else {
-            addName(id);
-            if (users.get(lower)?.tier === 'free') {
-              freeNames.push(id);
-              presentFree.add(lower);
+            // Rosters list people: two devices of one account are one name.
+            const name = usernameOf(id);
+            const nameKey = name.toLowerCase();
+            addName(name);
+            if (users.get(nameKey)?.tier === 'free' && !freeNames.some((n) => n.toLowerCase() === nameKey)) {
+              freeNames.push(name);
+              presentFree.add(nameKey);
             }
           }
         }
@@ -397,7 +402,8 @@ app.post('/token', async (req, res) => {
     }
 
     // Free tokens are short-lived so a kept one cannot sidestep the seat and quota checks above.
-    const at = new AccessToken(API_KEY, API_SECRET, { identity: user.username, ...(isFree ? { ttl: '2m' } : {}) });
+    const identity = participantId(user.username, sessionDevices.get(bearer(String(req.headers.authorization ?? ''))));
+    const at = new AccessToken(API_KEY, API_SECRET, { identity, name: user.username, ...(isFree ? { ttl: '2m' } : {}) });
     at.addGrant({ roomJoin: true, room: canonicalName, canPublish: true, canSubscribe: true });
     return res.json({ token: await at.toJwt(), hasPin: channelPins.has(key) });
   } catch (err) {
@@ -431,10 +437,12 @@ app.post('/proxy-token', async (req, res) => {
     if (existing.permanent) {
       await roomService.createRoom({ name: existing.name, emptyTimeout: 300 }).catch(() => {});
     }
-    const identity = `${PROXY_PREFIX}${t2.username}`;
-    const at = new AccessToken(API_KEY, API_SECRET, { identity, ttl: '2m' });
+    // `username` in the reply is the owner's device identity: the carrier matches it against the BLE sender.
+    const owner = participantId(t2.username, sessionDevices.get(String(req.body?.t2AuthToken ?? '')));
+    const identity = `${PROXY_PREFIX}${owner}`;
+    const at = new AccessToken(API_KEY, API_SECRET, { identity, name: t2.username, ttl: '2m' });
     at.addGrant({ roomJoin: true, room: existing.name, canPublish: false, canPublishData: true, canSubscribe: true });
-    return res.json({ token: await at.toJwt(), identity, username: t2.username, roomName: existing.name });
+    return res.json({ token: await at.toJwt(), identity, username: owner, roomName: existing.name });
   } catch (err) {
     return res.status(500).json({ error: (err as Error).message });
   }
@@ -450,7 +458,8 @@ app.post('/mute-track', async (req, res) => {
   if (!roomName || !trackSid) return res.status(400).json({ error: 'roomName and trackSid are required' });
 
   try {
-    await roomService.mutePublishedTrack(roomName, user.username, trackSid, muted);
+    const identity = participantId(user.username, sessionDevices.get(bearer(String(req.headers.authorization ?? ''))));
+    await roomService.mutePublishedTrack(roomName, identity, trackSid, muted);
     return res.json({ ok: true, muted });
   } catch (err) {
     return res.status(500).json({ error: (err as Error).message });
@@ -490,7 +499,9 @@ try {
   console.error('Failed to seed channels.txt:', err);
 }
 
+leasePublicKey(); // creates lease.ed25519.pem now rather than at the first sign-in
 registerAuthRoutes(app, { openSession, registrationSlot });
+registerUpgradeRoutes(app);
 
 registerAdminRoutes(app, {
   roomService,
