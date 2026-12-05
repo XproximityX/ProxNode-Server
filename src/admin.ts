@@ -162,7 +162,7 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
   const treeFailure = (res: Response, err: unknown) => {
     if (err instanceof TreeError) return res.status(err.status).json({ error: err.message });
     console.error('Server tree change failed:', err);
-    return res.status(500).json({ error: 'Could not save the change' });
+    return res.status(500).json({ error: `Could not save the change: ${(err as Error).message}` });
   };
 
   app.post('/admin/api/config', auth, (req, res) => {

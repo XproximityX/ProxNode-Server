@@ -17,7 +17,7 @@ export type Region = (typeof REGIONS)[number];
 /** Also the names of the landing hubs of every region. 'Corporate' waits for ProxHub. */
 export const CATEGORIES = ['Public', 'Industry & Trades', 'Outdoor & Marine', 'Off-Grid & Lifestyle'] as const;
 export type Category = (typeof CATEGORIES)[number];
-/** Where servers stored before regions existed are shown. */
+/** For servers stored before regions existed, and new ones that name none. */
 const DEFAULT_REGION: Region = 'AU/NZ';
 const OLD_CATEGORIES: Record<string, Category> = {
   'Industrial & Trades': 'Industry & Trades',
@@ -387,10 +387,12 @@ export function createServer(input: Record<string, unknown>, user: string, taken
   if (CATEGORIES.some((c) => c.toLowerCase() === name.toLowerCase())) {
     throw new TreeError(409, `"${name}" is a Regional Landing Server`);
   }
-  const region = REGIONS.find((r) => r === input.region);
-  if (!region) throw new TreeError(400, `Choose a region: ${REGIONS.join(', ')}`);
-  const category = input.category ? CATEGORIES.find((c) => c === input.category) : 'Public';
-  if (!category) throw new TreeError(400, 'Unknown category');
+  const wantedRegion = String(input.region ?? '').trim() || DEFAULT_REGION;
+  const region = REGIONS.find((r) => r === wantedRegion);
+  if (!region) throw new TreeError(400, `Unknown region "${wantedRegion}". Choose: ${REGIONS.join(', ')}`);
+  const wantedCategory = String(input.category ?? '').trim() || 'Public';
+  const category = CATEGORIES.find((c) => c === wantedCategory);
+  if (!category) throw new TreeError(400, `Unknown category "${wantedCategory}". Choose: ${CATEGORIES.join(', ')}`);
   const visibility = input.visibility;
   if (visibility !== 'public' && visibility !== 'unlisted') throw new TreeError(400, 'Visibility must be public or unlisted');
   const pin = String(input.pin ?? '').trim();

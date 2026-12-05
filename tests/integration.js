@@ -154,7 +154,7 @@ async function run() {
   const input = { name: 'Dig Crew', region: 'AU/NZ', category: 'Industry & Trades', visibility: 'public', pin: '1234' };
   await expect(401, 'POST', '/servers', { body: input });
   await expect(403, 'POST', '/servers', { token: freddy, body: input });
-  for (const bad of [{ pin: '12' }, { pin: 'abcd' }, { category: 'Corporate' }, { category: 'Nope' }, { region: '' }, { region: 'Mars' }, { visibility: 'secret' }, { name: 'a/b' }, { name: 'x' }, { name: 'A'.repeat(21) }]) {
+  for (const bad of [{ pin: '12' }, { pin: 'abcd' }, { category: 'Corporate' }, { category: 'Nope' }, { region: 'Mars' }, { visibility: 'secret' }, { name: 'a/b' }, { name: 'x' }, { name: 'A'.repeat(21) }]) {
     await expect(400, 'POST', '/servers', { token: alice, body: { ...input, ...bad } });
   }
   await expect(409, 'POST', '/servers', { token: alice, body: { ...input, name: 'public' } });
@@ -249,6 +249,8 @@ async function run() {
   assert.equal(saved().find((s) => s.id === id).createdBy, 'dave');
   await expect(200, 'POST', '/admin/api/servers', { admin: true, body: { name: 'Ownerless 1', region: 'Global', visibility: 'public' } });
   await expect(200, 'POST', '/admin/api/servers', { admin: true, body: { name: 'Ownerless 2', region: 'Global', visibility: 'public' } });
+  // Blank region and category default to AU/NZ and Public.
+  await expect(200, 'POST', '/admin/api/servers', { admin: true, body: { name: 'Blanks', region: '', category: '', visibility: 'public' } });
   await expect(200, 'POST', `/admin/api/servers/${id}/subchannels`, { admin: true, body: { name: 'Bay' } });
   const bay = saved().find((s) => s.id === id).subChannels.find((c) => c.name === 'Bay');
   await expect(200, 'DELETE', `/admin/api/servers/${id}/subchannels/${bay.id}`, { admin: true });

@@ -647,9 +647,19 @@ namespace ProxNodeServerManager
             try
             {
                 using (StreamReader reader = new StreamReader(response.GetResponseStream()))
-                    return Convert.ToString(Parse(reader.ReadToEnd())["error"]);
+                {
+                    string text = Convert.ToString(Parse(reader.ReadToEnd())["error"]);
+                    // Only a server from before regions answers with the bare message.
+                    return text == "Unknown category" ? text + " (the server is out of date: update and restart it)" : text;
+                }
             }
-            catch (Exception) { return error.Message; }
+            catch (Exception)
+            {
+                if (code == 502 || code == 503 || code == 504)
+                    return "HTTP " + code + ": the proxy is up but the token server behind it is not answering.";
+                if (code == 404) return "HTTP 404: this server has no such admin function. Update and restart it.";
+                return "HTTP " + code + ": " + error.Message;
+            }
         }
 
         /// <summary>Runs on a worker thread; calls back on the UI thread, unless the connection changed meanwhile.</summary>
