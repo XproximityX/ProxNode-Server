@@ -294,6 +294,13 @@ export function registerSocialRoutes(app: express.Express, deps: SocialDeps) {
     saveParty(users, { ...party, memberIds: [...party.memberIds, myId], pendingInvites: without(party.pendingInvites, myId) });
   });
 
+  change('/social/party/decline', (users, me, body) => {
+    const myId = idOf(me);
+    const party = parties(users).find((p) => p.partyId === body.partyId && p.pendingInvites.includes(myId));
+    if (!party) throw new SocialError(404, 'That party invite no longer exists');
+    saveParty(users, { ...party, pendingInvites: without(party.pendingInvites, myId) });
+  });
+
   change('/social/party/leave', (users, me) => {
     if (!socialOf(me).party) throw new SocialError(409, 'You are not in a party');
     leaveParty(users, me);

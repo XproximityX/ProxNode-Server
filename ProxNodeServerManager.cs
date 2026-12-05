@@ -581,6 +581,14 @@ namespace ProxNodeServerManager
             url = key = "";
             ClearData();
             SetBadge("Not connected", Theme.Border);
+            ClearStatusError("Ready"); // an error from the previous connection no longer applies
+        }
+
+        void ClearStatusError(string text)
+        {
+            if (status.ForeColor != Color.Tomato) return;
+            status.Text = text;
+            status.ForeColor = Theme.Muted;
         }
 
         void Connect(bool remember)
@@ -651,12 +659,18 @@ namespace ProxNodeServerManager
             }
         }
 
-        static string ErrorText(Exception error, out int code)
+        static string ErrorText(Exception error, Uri address, out int code)
         {
             code = 0;
             WebException web = error as WebException;
             HttpWebResponse response = web == null ? null : web.Response as HttpWebResponse;
-            if (response == null) return error.Message;
+            if (response == null)
+            {
+                // .NET words this as "the remote server" even for 127.0.0.1.
+                return address.IsLoopback && web != null && web.Status == WebExceptionStatus.ConnectFailure
+                    ? "The local server at " + address.Authority + " is not answering. Is it running?"
+                    : error.Message;
+            }
             code = (int)response.StatusCode;
             try
             {
@@ -688,7 +702,7 @@ namespace ProxNodeServerManager
                 int code = 0;
                 Stopwatch watch = Stopwatch.StartNew();
                 try { reply = Send(method, address, adminKey, body); }
-                catch (Exception ex) { error = ErrorText(ex, out code); }
+                catch (Exception ex) { error = ErrorText(ex, new Uri(address), out code); }
                 long ms = watch.ElapsedMilliseconds;
                 try
                 {
@@ -723,6 +737,7 @@ namespace ProxNodeServerManager
                     ShowState(state);
                     bool local = new Uri(url).IsLoopback;
                     SetBadge((local ? "Local" : "Remote") + " Online (" + ms + " ms)", Theme.Green);
+                    ClearStatusError("Connected");
                 },
                 delegate(string error, int code)
                 {
