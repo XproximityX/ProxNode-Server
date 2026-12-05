@@ -455,8 +455,11 @@ namespace ProxNodeServerManager
 
         // ---------- Local processes ----------
 
+        /// <summary>--autostart: the whole stack, as "Start All". The token server alone answers /token and /health
+        /// while Caddy's /livekit upstream is down, so every client joins a channel it cannot connect to.</summary>
         void StartServer()
         {
+            liveKit.Start();
             server.Start();
         }
 
