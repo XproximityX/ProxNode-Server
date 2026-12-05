@@ -34,6 +34,7 @@ import {
   removeSubChannel,
   setEmptyRetentionHours,
 } from './servers';
+import { forgetAccount } from './social';
 
 const ADMIN_KEY_PATH = path.resolve(__dirname, '..', 'admin.key');
 const getAdminKey = () =>
@@ -451,6 +452,7 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
     let removed: UserRecord | undefined;
     updateUsers((users) => {
       removed = users.get(t);
+      if (removed) forgetAccount(users, removed);
       users.delete(t);
     });
     const gone = removed as UserRecord | undefined;

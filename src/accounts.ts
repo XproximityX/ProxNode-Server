@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import type { SocialData } from './social';
 
 export type PlanType = 'FREE' | 'MONTHLY' | 'LIFETIME';
 
@@ -29,6 +30,8 @@ export interface Account {
   escrowReleased?: boolean;
   /** Card payments: when the hold ends by itself; 0 or absent = no running hold. */
   escrowHoldUntil?: number;
+  /** Absent until the account first takes part. */
+  social?: SocialData;
 }
 
 export interface Lease {

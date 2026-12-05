@@ -22,6 +22,7 @@ import { allowedDevices, leaseKeyPath, leasePublicKey, participantId, usernameOf
 import { heartbeatLease } from './auth';
 import { revocationList } from './escrow';
 import { registerUpgradeRoutes } from './upgrade';
+import { registerSocialRoutes } from './social';
 import {
   TreeError,
   VoiceServer,
@@ -59,6 +60,8 @@ const REGISTER_LIMIT = 5;
 const REGISTER_WINDOW_MS = 60 * 60 * 1000;
 const PIN_LIMIT = 5;
 const PIN_WINDOW_MS = 5 * 60 * 1000;
+/** A running app polls /rooms far more often than this. */
+const ONLINE_MS = 60_000;
 const PIN_LOCKED = 'Too many wrong PIN attempts. Try again in 5 minutes.';
 
 interface CachedRoom {
@@ -75,6 +78,8 @@ const activeSessions = new Map<string, string>();
 /** Device behind a session opened through /auth. */
 const sessionDevices = new Map<string, string>();
 const channelPins = new Map<string, string>();
+/** Last authenticated request per user (key: lower-case username). */
+const lastSeen = new Map<string, number>();
 const roomCache = new Map<string, CachedRoom>();
 /** Free users currently in LiveKit; `pending` is presence time not yet written to users.txt. */
 const wanLive = new Map<string, { last: number; pending: number }>();
@@ -114,6 +119,7 @@ function sessionUser(token: string): UserRecord | null {
   if (!user) activeSessions.delete(token);
   // A device dropped by a newer sign-in keeps its token only so that /rooms can tell it why.
   if (!user || isKicked(user, token)) return null;
+  lastSeen.set(name.toLowerCase(), Date.now());
   return user;
 }
 
@@ -648,6 +654,18 @@ try {
 console.log(`Lease public key ${leasePublicKey()} (from ${leaseKeyPath})`);
 registerAuthRoutes(app, { openSession, registrationSlot });
 registerUpgradeRoutes(app);
+registerSocialRoutes(app, {
+  getUser: getAuthenticatedUser,
+  isOnline: (username) => {
+    const key = username.toLowerCase();
+    if (Date.now() - (lastSeen.get(key) ?? 0) < ONLINE_MS) return true;
+    return Array.from(roomCache.values()).some((r) => r.participants.some((p) => p.toLowerCase() === key));
+  },
+  liveRoom: async (key) => {
+    await syncRoomsFromLiveKit();
+    return roomCache.get(key);
+  },
+});
 
 registerAdminRoutes(app, {
   roomService,
