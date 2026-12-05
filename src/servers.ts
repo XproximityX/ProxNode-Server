@@ -23,7 +23,23 @@ const OLD_CATEGORIES: Record<string, Category> = {
   'Industrial & Trades': 'Industry & Trades',
   'Off-Grid & Prep': 'Off-Grid & Lifestyle',
 };
-export type Visibility = 'public' | 'unlisted';
+export type Visibility = 'listed' | 'unlisted';
+/** Folders a user may nest under a category, e.g. Company -> Branch -> Site -> Project. */
+export const MAX_SUBCATEGORY_DEPTH = 4;
+const MAX_SUBCATEGORY_NAME = 24;
+export const MAX_SUBCATEGORIES_PER_USER = 32;
+const MAX_SUBCATEGORIES = 2000;
+
+/** A folder of the tree. `path` runs from just under the category down to the folder itself. */
+export interface SubCategory {
+  region: Region;
+  category: Category;
+  path: string[];
+  createdBy: string;
+  createdAt: number;
+  /** Last time it was made or held a server: an empty folder goes after the retention time. */
+  lastActiveAt: number;
+}
 
 export const MAIN = 'Main';
 const MAIN_ID = 'main';
@@ -67,6 +83,8 @@ export interface VoiceServer {
   region: Region;
   isLandingHub?: boolean;
   category: Category;
+  /** Folder path under the category, at most MAX_SUBCATEGORY_DEPTH long. */
+  subCategories: string[];
   visibility: Visibility;
   pin?: string;
   permanent: boolean;
@@ -115,11 +133,16 @@ function upgrade(list: Stored[]): Stored[] {
       ...s,
       region: REGIONS.find((r) => r === s.region) ?? DEFAULT_REGION,
       category: CATEGORIES.find((c) => c === s.category) ?? OLD_CATEGORIES[s.category] ?? 'Public',
+      subCategories: Array.isArray(s.subCategories) ? s.subCategories.map(String).slice(0, MAX_SUBCATEGORY_DEPTH) : [],
+      // Stored as 'public' before the rename to 'listed'.
+      visibility: s.visibility === 'unlisted' ? ('unlisted' as const) : ('listed' as const),
       subChannels: s.subChannels.filter((sub) => !isReservedName(sub.name)),
     }));
 }
 
-const stored: Stored[] = upgrade(readJson<{ servers?: Stored[] }>(SERVERS_PATH, {}).servers ?? []);
+const file = readJson<{ servers?: Stored[]; subCategories?: SubCategory[] }>(SERVERS_PATH, {});
+const stored: Stored[] = upgrade(file.servers ?? []);
+const folders: SubCategory[] = file.subCategories ?? [];
 let retentionHours = clampHours(readJson<{ emptyRetentionHours?: number }>(CONFIG_PATH, {}).emptyRetentionHours);
 let lastWrite = 0;
 let dirty = false;
@@ -144,7 +167,7 @@ export function setEmptyRetentionHours(value: unknown): number {
 }
 
 function save() {
-  atomicWrite(SERVERS_PATH, JSON.stringify({ servers: stored }, null, 2) + '\n');
+  atomicWrite(SERVERS_PATH, JSON.stringify({ servers: stored, subCategories: folders }, null, 2) + '\n');
   lastWrite = Date.now();
   dirty = false;
 }
@@ -172,7 +195,8 @@ function listHubs(): VoiceServer[] {
       region,
       isLandingHub: true,
       category,
-      visibility: 'public',
+      subCategories: [],
+      visibility: 'listed',
       permanent: true,
       createdBy: '',
       createdAt: 0,
@@ -193,7 +217,8 @@ export function listServers(): VoiceServer[] {
       name: c.name,
       region: DEFAULT_REGION,
       category: 'Public',
-      visibility: 'public',
+      subCategories: [],
+      visibility: 'listed',
       ...(c.pin ? { pin: c.pin } : {}),
       permanent: true,
       createdBy: c.owner,
@@ -270,7 +295,105 @@ export function purgeExpired(activeCount: (key: string) => number) {
       changed = true;
     }
   }
+  // An empty folder stays for the retention time; one that holds a server stays with it.
+  for (let i = folders.length - 1; i >= 0; i--) {
+    const folder = folders[i];
+    if (stored.some((s) => !s.legacy && isInside(s, folder))) {
+      if (now - folder.lastActiveAt >= ACTIVITY_WRITE_MS) {
+        folder.lastActiveAt = now;
+        changed = true;
+      }
+    } else if (now - folder.lastActiveAt >= retentionHours * HOUR_MS && !folders.some((f) => f !== folder && isInside(asServer(f), folder))) {
+      folders.splice(i, 1);
+      changed = true;
+    }
+  }
   if (changed) save();
+}
+
+const samePath = (a: string[], b: string[]) => a.length === b.length && a.every((s, i) => s.toLowerCase() === b[i].toLowerCase());
+const asServer = (f: SubCategory) => ({ region: f.region, category: f.category, subCategories: f.path });
+
+/** True if `at` is the folder or somewhere below it. */
+function isInside(at: Pick<VoiceServer, 'region' | 'category' | 'subCategories'>, folder: SubCategory): boolean {
+  return at.region === folder.region && at.category === folder.category
+    && at.subCategories.length >= folder.path.length
+    && samePath(at.subCategories.slice(0, folder.path.length), folder.path);
+}
+
+const findFolder = (region: Region, category: Category, path: string[]) =>
+  folders.find((f) => f.region === region && f.category === category && samePath(f.path, path));
+
+export const listSubCategories = () => folders.map(({ region, category, path }) => ({ region, category, path }));
+
+function cleanRegion(raw: unknown): Region {
+  const wanted = String(raw ?? '').trim() || DEFAULT_REGION;
+  const region = REGIONS.find((r) => r === wanted);
+  if (!region) throw new TreeError(400, `Unknown region "${wanted}". Choose: ${REGIONS.join(', ')}`);
+  return region;
+}
+
+function cleanCategory(raw: unknown): Category {
+  const wanted = String(raw ?? '').trim() || 'Public';
+  const category = CATEGORIES.find((c) => c === wanted);
+  if (!category) throw new TreeError(400, `Unknown category "${wanted}". Choose: ${CATEGORIES.join(', ')}`);
+  return category;
+}
+
+/** A folder path, spelled as the folders that already exist spell it. */
+function cleanPath(region: Region, category: Category, raw: unknown): string[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw new TreeError(400, 'subCategories must be a list of names');
+  if (raw.length > MAX_SUBCATEGORY_DEPTH) {
+    throw new TreeError(400, `Sub-categories go ${MAX_SUBCATEGORY_DEPTH} levels deep at most`);
+  }
+  const path: string[] = [];
+  for (const segment of raw) {
+    const name = cleanName(segment, 'Sub-category name', MAX_SUBCATEGORY_NAME);
+    const known = findFolder(region, category, [...path, name]);
+    path.push(known ? known.path[path.length] : name);
+  }
+  return path;
+}
+
+/** The folders of `path` that do not exist yet, refused if they would pass a limit. Nothing is stored. */
+function missingFolders(region: Region, category: Category, path: string[], user: string, asAdmin: boolean): SubCategory[] {
+  const now = Date.now();
+  const missing = path
+    .map((_, i) => path.slice(0, i + 1))
+    .filter((p) => !findFolder(region, category, p))
+    .map((p) => ({ region, category, path: p, createdBy: user, createdAt: now, lastActiveAt: now }));
+  if (missing.length === 0) return missing;
+  const self = user.toLowerCase();
+  if (!asAdmin && folders.filter((f) => f.createdBy.toLowerCase() === self).length + missing.length > MAX_SUBCATEGORIES_PER_USER) {
+    throw new TreeError(403, `Maximum of ${MAX_SUBCATEGORIES_PER_USER} sub-categories per account reached.`);
+  }
+  if (folders.length + missing.length > MAX_SUBCATEGORIES) throw new TreeError(403, 'The server has no room for more sub-categories.');
+  return missing;
+}
+
+/** Creates the folder `input.subCategories`, and any parent it lacks. */
+export function createSubCategory(input: Record<string, unknown>, user: string, asAdmin = false) {
+  const region = cleanRegion(input.region);
+  const category = cleanCategory(input.category);
+  const path = cleanPath(region, category, input.subCategories);
+  if (path.length === 0) throw new TreeError(400, 'Name the sub-category');
+  const missing = missingFolders(region, category, path, user, asAdmin);
+  if (missing.length === 0) throw new TreeError(409, `"${path.join(' > ')}" already exists`);
+  folders.push(...missing);
+  save();
+  return { region, category, path };
+}
+
+/** Removes an empty folder together with the empty folders under it. */
+export function removeSubCategory(input: Record<string, unknown>) {
+  const region = cleanRegion(input.region);
+  const category = cleanCategory(input.category);
+  const folder = findFolder(region, category, cleanPath(region, category, input.subCategories));
+  if (!folder) throw new TreeError(404, 'Not found');
+  if (stored.some((s) => !s.legacy && isInside(s, folder))) throw new TreeError(409, 'Delete the servers inside it first');
+  for (let i = folders.length - 1; i >= 0; i--) if (isInside(asServer(folders[i]), folder)) folders.splice(i, 1);
+  save();
 }
 
 /** Shown to everyone: permanent, in use or used within the retention time. */
@@ -288,6 +411,7 @@ export function publicView(server: VoiceServer, subs: SubChannel[], activeCount:
     region: server.region,
     isLandingHub: Boolean(server.isLandingHub),
     category: server.category,
+    subCategories: server.subCategories,
     visibility: server.visibility,
     hasPin: Boolean(server.pin),
     permanent: server.permanent,
@@ -312,7 +436,7 @@ export function publicView(server: VoiceServer, subs: SubChannel[], activeCount:
 export function browseView(activeCount: (key: string) => number) {
   return listServers().flatMap((server) => {
     const fresh = server.subChannels.filter((sub) => isFresh(server, sub, activeCount));
-    if (!server.permanent && (server.visibility !== 'public' || fresh.length === 0)) return [];
+    if (!server.permanent && (server.visibility !== 'listed' || fresh.length === 0)) return [];
     const subs = server.subChannels.filter((sub) => sub.name === MAIN || fresh.includes(sub));
     return [publicView(server, subs, activeCount)];
   });
@@ -387,26 +511,28 @@ export function createServer(input: Record<string, unknown>, user: string, taken
   if (CATEGORIES.some((c) => c.toLowerCase() === name.toLowerCase())) {
     throw new TreeError(409, `"${name}" is a Regional Landing Server`);
   }
-  const wantedRegion = String(input.region ?? '').trim() || DEFAULT_REGION;
-  const region = REGIONS.find((r) => r === wantedRegion);
-  if (!region) throw new TreeError(400, `Unknown region "${wantedRegion}". Choose: ${REGIONS.join(', ')}`);
-  const wantedCategory = String(input.category ?? '').trim() || 'Public';
-  const category = CATEGORIES.find((c) => c === wantedCategory);
-  if (!category) throw new TreeError(400, `Unknown category "${wantedCategory}". Choose: ${CATEGORIES.join(', ')}`);
-  const visibility = input.visibility;
-  if (visibility !== 'public' && visibility !== 'unlisted') throw new TreeError(400, 'Visibility must be public or unlisted');
+  const region = cleanRegion(input.region);
+  const category = cleanCategory(input.category);
+  const subCategories = cleanPath(region, category, input.subCategories);
+  // Apps and Managers from before the rename send 'public'.
+  const wanted = String(input.visibility ?? '').trim() || 'listed';
+  const visibility = wanted === 'public' ? 'listed' : wanted;
+  if (visibility !== 'listed' && visibility !== 'unlisted') throw new TreeError(400, 'Visibility must be listed or unlisted');
   const pin = String(input.pin ?? '').trim();
   if (pin && !/^\d{4}$/.test(pin)) throw new TreeError(400, 'The PIN must be 4 digits, or leave it empty');
   if (!(asAdmin && !user) && ownedServerNames(user).length >= MAX_SERVERS_PER_USER) {
     throw new TreeError(403, `Your plan allows ${MAX_SERVERS_PER_USER} server per account.`);
   }
   assertFreeKey(name, taken);
+  // An unlisted server must not publish its folder names: only its owner sees them, from the server itself.
+  const missing = visibility === 'listed' ? missingFolders(region, category, subCategories, user, asAdmin) : [];
   const now = Date.now();
   const server: VoiceServer = {
     id: newId('srv'),
     name,
     region,
     category,
+    subCategories,
     visibility,
     ...(pin ? { pin } : {}),
     permanent: false,
@@ -415,6 +541,7 @@ export function createServer(input: Record<string, unknown>, user: string, taken
     lastActiveAt: now,
     subChannels: [{ id: MAIN_ID, name: MAIN, permanent: false, createdBy: user, createdAt: now, lastActiveAt: now }],
   };
+  folders.push(...missing);
   stored.push(server);
   save();
   return server;

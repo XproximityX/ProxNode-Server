@@ -25,6 +25,9 @@ import {
   adminView,
   clashesOnMesh,
   createServer,
+  createSubCategory,
+  listSubCategories,
+  removeSubCategory,
   emptyRetentionHours,
   isUserServer,
   listServers,
@@ -153,6 +156,7 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
       revoked: revokedAccounts(),
       rooms,
       servers: adminView(deps.activeCount),
+      subCategories: listSubCategories(),
       emptyRetentionHours: emptyRetentionHours(),
     });
   });
@@ -182,7 +186,7 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
   /** The whole tree with PINs and owners, and who is in each room. `/channels` is the same list. */
   app.get(['/admin/api/servers', '/admin/api/channels'], auth, async (_req, res) => {
     const rooms = await deps.getRoomsSnapshot().catch(() => []);
-    res.json({ servers: adminView(deps.activeCount), rooms });
+    res.json({ servers: adminView(deps.activeCount), subCategories: listSubCategories(), rooms });
   });
 
   app.post('/admin/api/servers', auth, async (req, res) => {
@@ -193,6 +197,23 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
     try {
       const server = createServer(req.body ?? {}, owner, deps.takenNames(), true);
       return res.json({ ok: true, id: server.id });
+    } catch (err) {
+      return treeFailure(res, err);
+    }
+  });
+
+  app.post('/admin/api/subcategories', auth, (req, res) => {
+    try {
+      return res.json({ ok: true, subCategory: createSubCategory(req.body ?? {}, '', true) });
+    } catch (err) {
+      return treeFailure(res, err);
+    }
+  });
+
+  app.delete('/admin/api/subcategories', auth, (req, res) => {
+    try {
+      removeSubCategory(req.body ?? {});
+      return res.json({ ok: true });
     } catch (err) {
       return treeFailure(res, err);
     }

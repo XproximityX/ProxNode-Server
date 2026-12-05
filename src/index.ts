@@ -28,6 +28,8 @@ import {
   addSubChannel,
   browseView,
   createServer,
+  createSubCategory,
+  listSubCategories,
   emptyRetentionHours,
   listServers,
   lookupServer,
@@ -179,6 +181,7 @@ async function syncRoomsFromLiveKit() {
   const permChannels = loadPermanentChannels();
   const users = loadUsers();
   const liveKeys = new Set<string>();
+  let listed = false;
 
   for (const [token, user] of activeSessions.entries()) {
     if (!users.has(user.toLowerCase())) activeSessions.delete(token);
@@ -202,6 +205,7 @@ async function syncRoomsFromLiveKit() {
     const tree = treeRooms();
     const occupied: string[] = [];
     const lkRooms = await roomService.listRooms();
+    listed = true;
     const presentFree = new Set<string>();
     let complete = true;
     for (const r of lkRooms) {
@@ -279,6 +283,10 @@ async function syncRoomsFromLiveKit() {
 
   const now = Date.now();
   for (const [key, cached] of roomCache.entries()) {
+    // A room LiveKit has closed holds nobody, however recently it was first seen.
+    if (listed && !liveKeys.has(key) && cached.numParticipants > 0) {
+      roomCache.set(key, { ...cached, numParticipants: 0, participants: [], freeParticipants: [] });
+    }
     if (!permChannels.has(key) && !liveKeys.has(key) && now - cached.createdAt > 15000) {
       roomCache.delete(key);
       channelPins.delete(key);
@@ -550,7 +558,17 @@ app.get('/rooms', async (req, res) => {
   // Unlisted channels are named only to their owner and the people inside them.
   const tree = treeRooms();
   const self = user?.username.toLowerCase();
-  const visible = Array.from(roomCache.entries()).filter(([key, room]) => {
+  const all = new Map(roomCache);
+  // Listed user servers are named here from the moment they are made, before anybody has joined them.
+  for (const server of browseView(activeCount)) {
+    if (server.isLandingHub || server.permanent) continue;
+    for (const { roomKey } of server.subChannels) {
+      const key = roomKey.toLowerCase();
+      if (all.has(key)) continue;
+      all.set(key, { name: roomKey, numParticipants: 0, participants: [], freeParticipants: [], hasPin: server.hasPin, permanent: false, createdAt: 0 });
+    }
+  }
+  const visible = Array.from(all.entries()).filter(([key, room]) => {
     const server = tree.get(key)?.server;
     if (server?.visibility !== 'unlisted') return true;
     if (user?.tier === 'pro' && server.createdBy.toLowerCase() === self) return true;
@@ -560,6 +578,7 @@ app.get('/rooms', async (req, res) => {
     revocations,
     ...(user?.tier === 'pro' ? {
       servers: browseView(activeCount),
+      subCategories: listSubCategories(),
       ownedServers: ownedServerNames(user.username),
       myServers: ownedView(user.username, activeCount),
       emptyRetentionHours: emptyRetentionHours(),
@@ -579,15 +598,14 @@ app.get('/rooms', async (req, res) => {
 });
 
 /** The server tree is a T2 PRO / T3 LIFETIME feature. */
-function treeRoute(handle: (req: express.Request, user: UserRecord) => VoiceServer) {
+function treeRoute(handle: (req: express.Request, user: UserRecord) => object) {
   return async (req: express.Request, res: express.Response) => {
     const user = getAuthenticatedUser(String(req.headers.authorization ?? ''));
     if (!user) return res.status(401).json({ error: 'Session expired' });
     if (user.tier !== 'pro') return res.status(403).json({ error: 'The server browser needs ProxChat Pro.' });
     try {
       await syncRoomsFromLiveKit();
-      const server = handle(req, user);
-      return res.json({ server: publicView(server, server.subChannels, activeCount) });
+      return res.json(handle(req, user));
     } catch (err) {
       if (err instanceof TreeError) return res.status(err.status).json({ error: err.message });
       console.error('Server tree request failed:', err);
@@ -596,13 +614,17 @@ function treeRoute(handle: (req: express.Request, user: UserRecord) => VoiceServ
   };
 }
 
+const serverReply = (server: VoiceServer) => ({ server: publicView(server, server.subChannels, activeCount) });
+
 app.get('/servers/lookup', treeRoute((req) => {
   const found = lookupServer(String(req.query.q ?? ''));
   if (!found) throw new TreeError(404, 'No server of exactly that name');
-  return found;
+  return serverReply(found);
 }));
 
-app.post('/servers', treeRoute((req, user) => createServer(req.body ?? {}, user.username, takenNames())));
+app.post('/servers', treeRoute((req, user) => serverReply(createServer(req.body ?? {}, user.username, takenNames()))));
+
+app.post('/subcategories', treeRoute((req, user) => ({ subCategory: createSubCategory(req.body ?? {}, user.username) })));
 
 app.post('/servers/:serverId/subchannels', treeRoute((req, user) => {
   const serverId = String(req.params.serverId);
@@ -610,7 +632,7 @@ app.post('/servers/:serverId/subchannels', treeRoute((req, user) => {
   const required = listServers().find((s) => s.id === serverId)?.pin;
   // addSubChannel refuses a wrong PIN itself; here it is only counted and locked out.
   if (required && checkPin(req, user.username, serverId, required, pin) === 'locked') throw new TreeError(429, PIN_LOCKED);
-  return addSubChannel(serverId, req.body?.name, pin, user.username, takenNames());
+  return serverReply(addSubChannel(serverId, req.body?.name, pin, user.username, takenNames()));
 }));
 
 try {
