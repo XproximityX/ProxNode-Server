@@ -160,28 +160,62 @@ async function run() {
   await expect(409, 'POST', '/servers', { token: alice, body: { ...input, name: 'public' } });
   ok('refuses bad input, free accounts, Corporate and names too long for the mesh');
 
-  const at = { region: 'AU/NZ', category: 'Industry & Trades' };
-  const deep = ['Acme', 'North', 'Yard', 'Bridge'];
-  await expect(403, 'POST', '/subcategories', { token: freddy, body: { ...at, subCategories: ['Acme'] } });
-  for (const bad of [[], [...deep, 'Fifth'], ['x'.repeat(25)], ['Alpha'], ['Acme', 'bravo'], ['a/b'], 'Acme']) {
-    await expect(400, 'POST', '/subcategories', { token: dave, body: { ...at, subCategories: bad } });
+  const place = { region: 'AU/NZ', category: 'Industry & Trades', visibility: 'unlisted' };
+  const deep = ['Fonterra', 'Waikato', 'Hautapu', 'Boiler House'];
+  const companies = [];
+  for (const [token, name, voice] of [[dave, 'Company1 Server', 'Steam'], [bob, 'Company2 Server', 'Water']]) {
+    // A folder path sent with a new server is ignored: sub-categories are made inside it.
+    const { server: made } = await expect(200, 'POST', '/servers', { token, body: { ...place, name, subCategories: ['Nope'] } });
+    assert.deepEqual(made.folders, []);
+    const dirs = `/servers/${made.id}/folders`;
+    await expect(404, 'POST', dirs, { token, body: { name: 'Waikato', parentPath: ['Fonterra'] } });
+    for (let i = 0; i < deep.length; i++) {
+      await expect(200, 'POST', dirs, { token, body: { name: deep[i], parentPath: deep.slice(0, i) } });
+    }
+    await expect(400, 'POST', dirs, { token, body: { name: 'Fifth', parentPath: deep } });
+    await expect(409, 'POST', dirs, { token, body: { name: 'fonterra' } });
+    for (const bad of ['x'.repeat(25), 'Alpha', 'a/b', '']) await expect(400, 'POST', dirs, { token, body: { name: bad } });
+    await expect(404, 'POST', `/servers/${made.id}/subchannels`, { token, body: { name: voice, folderPath: ['Nowhere'] } });
+    const { server: full } = await expect(200, 'POST', `/servers/${made.id}/subchannels`, {
+      token, body: { name: voice, folderPath: deep.map((s) => s.toLowerCase()) },
+    });
+    assert.deepEqual(full.folders.map((f) => f.path), deep.map((_, i) => deep.slice(0, i + 1)));
+    assert.deepEqual(full.subChannels.map((c) => [c.name, c.folderPath, c.roomKey]), [
+      ['Main', [], name],
+      [voice, deep, `${name} / ${voice}`],
+    ]);
+    companies.push(full);
   }
-  const { subCategory } = await expect(200, 'POST', '/subcategories', { token: dave, body: { ...at, subCategories: [' Acme ', 'North', 'Yard', 'Bridge'] } });
-  assert.deepEqual(subCategory.path, deep);
-  await expect(409, 'POST', '/subcategories', { token: bob, body: { ...at, subCategories: ['acme'] } });
-  await expect(400, 'POST', '/servers', { token: dave, body: { ...input, name: 'Too Deep', subCategories: [...deep, 'Fifth'] } });
-  assert.deepEqual((await tree(alice)).subCategories.map((f) => f.path.length), [1, 2, 3, 4]);
-  await expect(200, 'POST', '/admin/api/subcategories', { admin: true, body: { ...at, subCategories: ['Spare', 'Empty'] } });
-  await expect(200, 'DELETE', '/admin/api/subcategories', { admin: true, body: { ...at, subCategories: ['Spare'] } });
-  const { server: nested } = await expect(200, 'POST', '/servers', { token: dave, body: { ...at, name: 'Deep Site', visibility: 'public', subCategories: ['acme', 'north', 'yard', 'bridge'] } });
-  assert.equal(nested.visibility, 'listed');
-  assert.deepEqual(nested.subCategories, deep);
-  const fresh = await tree(alice);
-  assert.equal(fresh.rooms.find((r) => r.name === 'Deep Site')?.numParticipants, 0);
-  assert.deepEqual(fresh.servers.find((s) => s.id === nested.id).subCategories, deep);
-  await expect(409, 'DELETE', '/admin/api/subcategories', { admin: true, body: { ...at, subCategories: ['Acme'] } });
-  await expect(200, 'DELETE', `/admin/api/servers/${nested.id}`, { admin: true });
-  ok('sub-categories nest 4 deep, and a Listed server in one shows in GET /rooms at once');
+  const [one, two] = companies;
+  await expect(403, 'POST', `/servers/${one.id}/folders`, { token: freddy, body: { name: 'Free' } });
+  await expect(404, 'POST', '/subcategories', { token: dave, body: { ...place, subCategories: ['Loose'] } }).catch((e) => {
+    // Express answers an unknown route with HTML.
+    if (!(e instanceof SyntaxError)) throw e;
+  });
+  const own = await tree(dave);
+  assert.equal(own.subCategories, undefined);
+  assert.ok(!own.servers.some((s) => s.id === one.id || s.id === two.id));
+  assert.deepEqual(own.myServers[0].folders.map((f) => f.path.length), [1, 2, 3, 4]);
+
+  const adminDirs = `/admin/api/servers/${one.id}/folders`;
+  await expect(401, 'POST', adminDirs, { body: { name: 'Spare' } });
+  await expect(200, 'POST', adminDirs, { admin: true, body: { name: 'Spare' } });
+  await expect(200, 'POST', adminDirs, { admin: true, body: { name: 'Empty', parentPath: ['Spare'] } });
+  await expect(200, 'POST', `/admin/api/servers/${one.id}/subchannels`, { admin: true, body: { name: 'Kiln', folderPath: ['Fonterra'] } });
+  const dirsOf = async () => (await expect(200, 'GET', '/admin/api/servers', { admin: true })).servers.find((s) => s.id === one.id).folders;
+  const find = (list, name) => list.find((f) => f.path[f.path.length - 1] === name).id;
+  let list = await dirsOf();
+  await expect(409, 'DELETE', `${adminDirs}/${find(list, 'Fonterra')}`, { admin: true });
+  await expect(200, 'DELETE', `${adminDirs}/${find(list, 'Spare')}`, { admin: true });
+  list = await dirsOf();
+  assert.deepEqual(list.map((f) => f.path.length), [1, 2, 3, 4]);
+  for (const s of companies) await expect(200, 'DELETE', `/admin/api/servers/${s.id}`, { admin: true });
+  ok('Company1 and Company2 each hold their own Fonterra > Waikato > Hautapu > Boiler House and voice channels');
+
+  const hubDirs = `/servers/${hub.id}/folders`;
+  await expect(200, 'POST', hubDirs, { token: alice, body: { name: 'Trade Talk' } });
+  await expect(200, 'POST', hubSubs, { token: alice, body: { name: 'Fitters', folderPath: ['Trade Talk'] } });
+  ok('a landing hub takes sub-categories too');
 
   const before = Date.now();
   const { server: created } = await expect(200, 'POST', '/servers', { token: alice, body: input });
@@ -314,7 +348,7 @@ async function run() {
     const servers = saved();
     for (const s of servers.filter((x) => x.name === 'Dig Crew' || x.id === hub.id)) {
       s.lastActiveAt = Date.now() - hours * HOUR;
-      for (const c of s.subChannels) c.lastActiveAt = s.lastActiveAt;
+      for (const c of [...s.subChannels, ...s.folders]) c.lastActiveAt = s.lastActiveAt;
     }
     fs.writeFileSync(path.join(dir, 'servers.json'), JSON.stringify({ servers }));
   };
@@ -339,6 +373,10 @@ async function run() {
   });
   assert.ok(!saved().some((s) => s.name === 'Dig Crew'));
   assert.deepEqual(names(state.servers.find((s) => s.id === hub.id).subChannels), ['Lobby']);
+  await until('empty sub-category purge', async () => {
+    const s = await tree(await login('alice'));
+    return s.servers.find((x) => x.id === hub.id).folders.length === 0;
+  });
   ok('after 72 h empty: erased, while the hub and its Lobby remain');
 
   console.log(`${passed} checks passed`);

@@ -25,11 +25,10 @@ import { registerUpgradeRoutes } from './upgrade';
 import {
   TreeError,
   VoiceServer,
+  addFolder,
   addSubChannel,
   browseView,
   createServer,
-  createSubCategory,
-  listSubCategories,
   emptyRetentionHours,
   listServers,
   lookupServer,
@@ -578,7 +577,6 @@ app.get('/rooms', async (req, res) => {
     revocations,
     ...(user?.tier === 'pro' ? {
       servers: browseView(activeCount),
-      subCategories: listSubCategories(),
       ownedServers: ownedServerNames(user.username),
       myServers: ownedView(user.username, activeCount),
       emptyRetentionHours: emptyRetentionHours(),
@@ -624,16 +622,21 @@ app.get('/servers/lookup', treeRoute((req) => {
 
 app.post('/servers', treeRoute((req, user) => serverReply(createServer(req.body ?? {}, user.username, takenNames()))));
 
-app.post('/subcategories', treeRoute((req, user) => ({ subCategory: createSubCategory(req.body ?? {}, user.username) })));
-
-app.post('/servers/:serverId/subchannels', treeRoute((req, user) => {
+/** A route that adds something inside a server, guarded by that server's PIN. */
+const insideServer = (add: (serverId: string, body: Record<string, unknown>, pin: string, user: string) => VoiceServer) => treeRoute((req, user) => {
   const serverId = String(req.params.serverId);
   const pin = String(req.body?.pin ?? '').trim();
   const required = listServers().find((s) => s.id === serverId)?.pin;
-  // addSubChannel refuses a wrong PIN itself; here it is only counted and locked out.
+  // The tree refuses a wrong PIN itself; here it is only counted and locked out.
   if (required && checkPin(req, user.username, serverId, required, pin) === 'locked') throw new TreeError(429, PIN_LOCKED);
-  return serverReply(addSubChannel(serverId, req.body?.name, pin, user.username, takenNames()));
-}));
+  return serverReply(add(serverId, req.body ?? {}, pin, user.username));
+});
+
+app.post('/servers/:serverId/folders', insideServer((id, body, pin, user) =>
+  addFolder(id, body.name, body.parentPath, pin, user)));
+
+app.post('/servers/:serverId/subchannels', insideServer((id, body, pin, user) =>
+  addSubChannel(id, body.name, body.folderPath, pin, user, takenNames())));
 
 try {
   updateChannels(() => {}); // drops the Alpha and Bravo lines of older servers

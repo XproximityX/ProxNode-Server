@@ -20,7 +20,7 @@ using System.Windows.Forms;
 
 [assembly: AssemblyTitle("ProxNode Server Manager")]
 [assembly: AssemblyProduct("ProxNode")]
-[assembly: AssemblyVersion("2.3.0.0")]
+[assembly: AssemblyVersion("2.4.0.0")]
 
 namespace ProxNodeServerManager
 {
@@ -388,11 +388,9 @@ namespace ProxNodeServerManager
         DataGridView gridUsers, gridVouchers, gridRevoked, gridAudit;
         TreeView treeChannels;
         Button btnNewFolder;
-        Label lblLocation;
+        Label lblTarget;
         NumericUpDown numCodes, numRetention;
         Button btnSaveRetention, btnNewServer, btnNewSub;
-        TextBox txtNewName, txtOwner, txtNewPin;
-        ComboBox cmbRegion, cmbCategory, cmbVisibility;
         // Lower-case room names of the landing hub lobbies, which cannot be deleted.
         readonly HashSet<string> hubLobbies = new HashSet<string>();
         bool retentionEdited, showingRetention;
@@ -403,14 +401,13 @@ namespace ProxNodeServerManager
         {
             public string Kind; // region, category, folder, server, channel, other
             public string Region, Category;
+            /// <summary>The sub-category path inside the server; empty at its root.</summary>
             public string[] Path = new string[0];
             public string ServerId, ServerName, Room, DeletePath;
         }
 
         // Lower-case room name -> /admin path that deletes that server or sub-channel.
         readonly Dictionary<string, string> treeDeletes = new Dictionary<string, string>();
-        // Lower-case room name -> id and name of the server it belongs to.
-        readonly Dictionary<string, string[]> treeServers = new Dictionary<string, string[]>();
         FlowLayoutPanel localControls;
         RichTextBox logs;
         CheckBox chkVerbose;
@@ -999,17 +996,15 @@ namespace ProxNodeServerManager
             while (nodes.Count > keep) nodes.RemoveAt(nodes.Count - 1);
         }
 
-        /// <summary>Region, category, sub-categories, servers, then sub-channels; live rooms outside the tree come last.</summary>
+        /// <summary>Region, category, server, its sub-categories, then voice channels; live rooms outside the tree come last.</summary>
         void ShowTree(Dictionary<string, object> state, out int servers, out int channels)
         {
             Dictionary<string, Dictionary<string, object>> live = new Dictionary<string, Dictionary<string, object>>(StringComparer.OrdinalIgnoreCase);
             foreach (Dictionary<string, object> r in Records(state, "rooms")) live[Str(r, "name")] = r;
             HashSet<string> shown = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             treeDeletes.Clear();
-            treeServers.Clear();
             hubLobbies.Clear();
             List<Dictionary<string, object>> tree = Records(state, "servers");
-            List<Dictionary<string, object>> folders = Records(state, "subCategories");
             servers = tree.Count;
             channels = tree.Sum(s => Records(s, "subChannels").Count);
 
@@ -1028,9 +1023,7 @@ namespace ProxNodeServerManager
                     List<Dictionary<string, object>> inCategory = inRegion.Where(s => Str(s, "category") == category).ToList();
                     TreeNode categoryNode = Node(regionNode.Nodes, ref c0, "c:" + category, category + Online(inCategory),
                         new TreeItem { Kind = "category", Region = region, Category = category }, false);
-                    List<string[]> paths = folders.Where(f => Str(f, "region") == region && Str(f, "category") == category)
-                        .Select(f => Strings(f, "path")).ToList();
-                    ShowFolder(categoryNode, region, category, new string[0], paths, inCategory, live, shown);
+                    ShowServers(categoryNode, region, category, inCategory, live, shown);
                 }
                 Trim(regionNode.Nodes, c0);
                 if (first && region == "AU/NZ") regionNode.Expand();
@@ -1068,63 +1061,68 @@ namespace ProxNodeServerManager
             return path.Length >= prefix.Length && !prefix.Where((p, i) => !string.Equals(p, path[i], StringComparison.OrdinalIgnoreCase)).Any();
         }
 
-        /// <summary>Fills one category or sub-category node: its folders first, then its own servers.</summary>
-        void ShowFolder(TreeNode parent, string region, string category, string[] path, List<string[]> folders,
-            List<Dictionary<string, object>> servers, Dictionary<string, Dictionary<string, object>> live, HashSet<string> shown)
+        /// <summary>The servers of one category, landing hubs first.</summary>
+        void ShowServers(TreeNode parent, string region, string category, List<Dictionary<string, object>> servers,
+            Dictionary<string, Dictionary<string, object>> live, HashSet<string> shown)
         {
             int at = 0;
-            List<Dictionary<string, object>> below = servers.Where(s => StartsWith(Strings(s, "subCategories"), path)).ToList();
-            // An unlisted server's folders are not in the folder list: take them from the server.
-            IEnumerable<string> names = folders.Concat(below.Select(s => Strings(s, "subCategories")))
-                .Where(p => p.Length > path.Length && StartsWith(p, path))
-                .Select(p => p[path.Length])
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .OrderBy(n => n, StringComparer.OrdinalIgnoreCase);
-            foreach (string name in names.ToList())
-            {
-                string[] child = path.Concat(new string[] { name }).ToArray();
-                TreeNode node = Node(parent.Nodes, ref at, "f:" + name.ToLowerInvariant(),
-                    "[" + name + "]" + Online(below.Where(s => StartsWith(Strings(s, "subCategories"), child))),
-                    new TreeItem { Kind = "folder", Region = region, Category = category, Path = child }, true);
-                ShowFolder(node, region, category, child, folders, servers, live, shown);
-            }
-            // Hubs keep their place at the top: the sort is stable.
-            foreach (Dictionary<string, object> s in below.Where(s => Strings(s, "subCategories").Length == path.Length)
-                .OrderBy(s => Flag(s, "isLandingHub") ? 0 : 1).ThenBy(s => Str(s, "name")).ToList())
+            foreach (Dictionary<string, object> s in servers.OrderBy(s => Flag(s, "isLandingHub") ? 0 : 1).ThenBy(s => Str(s, "name")).ToList())
             {
                 bool hub = Flag(s, "isLandingHub");
                 string pin = Str(s, "pin");
                 string owner = Str(s, "createdBy");
                 string id = Str(s, "id");
-                string deleteServer = "/admin/api/servers/" + Esc(id);
-                string title = (hub ? "Landing Hub: " : "Server: ") + Str(s, "name") + "   " +
-                    (Str(s, "visibility") == "unlisted" ? "Unlisted" : "Listed") +
+                string title = (hub ? "Landing Hub: " : "Server: ") + Str(s, "name") + "   [" +
+                    (Str(s, "visibility") == "unlisted" ? "Unlisted" : "Listed") + "]" +
                     "  |  " + (pin.Length > 0 ? "PIN " + pin : "Open") +
                     "  |  Owner " + (owner.Length > 0 ? owner : "-") +
                     "  |  " + Records(s, "subChannels").Sum(c => Num(c, "activeCount")) + " online";
-                TreeItem item = new TreeItem { Kind = "server", Region = region, Category = category, Path = path,
-                    ServerId = id, ServerName = Str(s, "name"), DeletePath = hub ? null : deleteServer };
-                TreeNode server = Node(parent.Nodes, ref at, "s:" + id, title, item, path.Length > 0 || !hub);
-                int c0 = 0;
-                foreach (Dictionary<string, object> sub in Records(s, "subChannels"))
-                {
-                    string room = Str(sub, "roomKey");
-                    bool main = Str(sub, "name") == (hub ? "Lobby" : "Main");
-                    string delete = main ? (hub ? null : deleteServer) : deleteServer + "/subchannels/" + Esc(Str(sub, "id"));
-                    if (hub && main) hubLobbies.Add(room.ToLowerInvariant());
-                    shown.Add(room);
-                    treeServers[room.ToLowerInvariant()] = new string[] { id, Str(s, "name") };
-                    if (delete != null) treeDeletes[room.ToLowerInvariant()] = delete;
-                    Dictionary<string, object> r;
-                    live.TryGetValue(room, out r);
-                    string people = People(r);
-                    Node(server.Nodes, ref c0, "ch:" + Str(sub, "id"), "# " + Str(sub, "name") + "   " + Num(sub, "activeCount") + " online" +
-                        (people.Length > 0 ? ": " + people : "") + "  |  " + PruneText(sub),
-                        new TreeItem { Kind = "channel", Region = region, Category = category, Path = path,
-                            ServerId = id, ServerName = Str(s, "name"), Room = room, DeletePath = delete },
-                        hub ? people.Length > 0 : true);
-                }
-                Trim(server.Nodes, c0);
+                TreeItem item = new TreeItem { Kind = "server", Region = region, Category = category,
+                    ServerId = id, ServerName = Str(s, "name"), DeletePath = hub ? null : "/admin/api/servers/" + Esc(id) };
+                TreeNode node = Node(parent.Nodes, ref at, "s:" + id, title, item, !hub);
+                ShowFolder(node, s, item, new string[0], live, shown);
+            }
+            Trim(parent.Nodes, at);
+        }
+
+        /// <summary>Fills a server (empty path) or sub-category node: sub-categories first, then its voice channels.</summary>
+        void ShowFolder(TreeNode parent, Dictionary<string, object> s, TreeItem server, string[] path,
+            Dictionary<string, Dictionary<string, object>> live, HashSet<string> shown)
+        {
+            bool hub = Flag(s, "isLandingHub");
+            string deleteServer = "/admin/api/servers/" + Esc(server.ServerId);
+            int at = 0;
+            foreach (Dictionary<string, object> folder in Records(s, "folders")
+                .Where(f => Strings(f, "path").Length == path.Length + 1 && StartsWith(Strings(f, "path"), path))
+                .OrderBy(f => Strings(f, "path").Last(), StringComparer.OrdinalIgnoreCase).ToList())
+            {
+                string[] child = Strings(folder, "path");
+                long online = Records(s, "subChannels").Where(c => StartsWith(Strings(c, "folderPath"), child)).Sum(c => Num(c, "activeCount"));
+                TreeItem item = new TreeItem { Kind = "folder", Region = server.Region, Category = server.Category, Path = child,
+                    ServerId = server.ServerId, ServerName = server.ServerName,
+                    DeletePath = deleteServer + "/folders/" + Esc(Str(folder, "id")) };
+                TreeNode node = Node(parent.Nodes, ref at, "f:" + Str(folder, "id"),
+                    "[" + child.Last() + "]" + (online > 0 ? "   (" + online + " online)" : ""), item, true);
+                ShowFolder(node, s, server, child, live, shown);
+            }
+            foreach (Dictionary<string, object> sub in Records(s, "subChannels"))
+            {
+                string[] folderPath = Strings(sub, "folderPath");
+                if (folderPath.Length != path.Length || !StartsWith(folderPath, path)) continue;
+                string room = Str(sub, "roomKey");
+                bool main = Str(sub, "name") == (hub ? "Lobby" : "Main");
+                string delete = main ? (hub ? null : deleteServer) : deleteServer + "/subchannels/" + Esc(Str(sub, "id"));
+                if (hub && main) hubLobbies.Add(room.ToLowerInvariant());
+                shown.Add(room);
+                if (delete != null) treeDeletes[room.ToLowerInvariant()] = delete;
+                Dictionary<string, object> r;
+                live.TryGetValue(room, out r);
+                string people = People(r);
+                Node(parent.Nodes, ref at, "ch:" + Str(sub, "id"), "# " + Str(sub, "name") + "   " + Num(sub, "activeCount") + " online" +
+                    (people.Length > 0 ? ": " + people : "") + "  |  " + PruneText(sub),
+                    new TreeItem { Kind = "channel", Region = server.Region, Category = server.Category, Path = path,
+                        ServerId = server.ServerId, ServerName = server.ServerName, Room = room, DeletePath = delete },
+                    hub ? people.Length > 0 : true);
             }
             Trim(parent.Nodes, at);
         }
@@ -1134,19 +1132,10 @@ namespace ProxNodeServerManager
             return treeChannels.SelectedNode == null ? null : treeChannels.SelectedNode.Tag as TreeItem;
         }
 
-        /// <summary>Where a new server or sub-category goes: the selected node, as long as the boxes still name its place.</summary>
-        string[] SelectedPath()
-        {
-            TreeItem item = Selected();
-            return item != null && item.Region == cmbRegion.Text && item.Category == cmbCategory.Text ? item.Path : new string[0];
-        }
-
         void TreeSelected()
         {
             TreeItem item = Selected();
             if (filling || item == null) return;
-            if (item.Region != null) cmbRegion.SelectedItem = item.Region;
-            if (item.Category != null) cmbCategory.SelectedItem = item.Category;
             txtChan.Text = item.Room ?? "";
             txtPin.Text = "";
             UpdateActions();
@@ -1208,7 +1197,6 @@ namespace ProxNodeServerManager
             lblRooms.Text = "";
             txtCodes.Text = "";
             treeDeletes.Clear();
-            treeServers.Clear();
             hubLobbies.Clear();
             retentionEdited = false;
             SelectUser(null);
@@ -1281,15 +1269,20 @@ namespace ProxNodeServerManager
             string channel = txtChan.Text.Trim();
             btnCloseRoom.Enabled = ready && channel.Length > 0;
             TreeItem item = Selected();
-            btnDeleteChannel.Enabled = ready && (item != null && (item.DeletePath != null || item.Kind == "folder")
+            btnDeleteChannel.Enabled = ready && (item != null && item.DeletePath != null
                 || channel.Length > 0 && !hubLobbies.Contains(channel.ToLowerInvariant()) && (item == null || item.Room != channel));
             btnUnrevoke.Enabled = ready && SelectedKey(gridRevoked) != null;
             btnNewServer.Enabled = ready;
-            btnNewSub.Enabled = ready && (item != null && item.ServerId != null || treeServers.ContainsKey(channel.ToLowerInvariant()));
-            string[] path = SelectedPath();
-            btnNewFolder.Enabled = ready && path.Length < MaxSubCategoryDepth;
-            lblLocation.Text = "Location: " + string.Join(" > ", new string[] { cmbRegion.Text, cmbCategory.Text }.Concat(path).ToArray()) +
-                (path.Length >= MaxSubCategoryDepth ? "  (deepest level)" : "");
+            bool inServer = item != null && item.ServerId != null;
+            btnNewSub.Enabled = ready && inServer;
+            btnNewFolder.Enabled = ready && inServer && item.Path.Length < MaxSubCategoryDepth;
+            lblTarget.Text = !inServer ? "Select a server (or something inside it) to add sub-categories and voice channels."
+                : "Selected: " + PlaceOf(item) + (item.Path.Length >= MaxSubCategoryDepth ? "   (deepest sub-category level)" : "");
+        }
+
+        static string PlaceOf(TreeItem item)
+        {
+            return string.Join(" > ", new string[] { item.ServerName }.Concat(item.Path).ToArray());
         }
 
         // ---------- Actions ----------
@@ -1369,55 +1362,114 @@ namespace ProxNodeServerManager
             Edit("POST", "/admin/api/channels", body, "Save channel " + name, delegate { txtPin.Text = ""; });
         }
 
+        /// <summary>A modal form of labelled rows. True if confirmed.</summary>
+        bool Ask(string title, string confirm, params object[] rows)
+        {
+            using (Form f = new Form())
+            {
+                f.AutoScaleDimensions = new SizeF(96F, 96F);
+                f.AutoScaleMode = AutoScaleMode.Dpi;
+                f.Text = title;
+                f.Font = Font;
+                f.BackColor = Theme.Surface;
+                f.ForeColor = Theme.Text;
+                f.FormBorderStyle = FormBorderStyle.FixedDialog;
+                f.MaximizeBox = f.MinimizeBox = false;
+                f.ShowInTaskbar = false;
+                f.StartPosition = FormStartPosition.CenterParent;
+                f.AutoSize = true;
+                f.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+                Theme.DarkTitleBar(f);
+
+                FlowLayoutPanel body = new FlowLayoutPanel();
+                body.FlowDirection = FlowDirection.TopDown;
+                body.WrapContents = false;
+                body.AutoSize = true;
+                body.AutoSizeMode = AutoSizeMode.GrowAndShrink;
+                body.Padding = new Padding(16);
+                // Rows are pairs: a label, then its control or a read-only text.
+                for (int i = 0; i + 1 < rows.Length; i += 2)
+                {
+                    body.Controls.Add(Theme.Label((string)rows[i], Theme.Muted));
+                    Control c = rows[i + 1] as Control;
+                    if (c == null)
+                    {
+                        c = Theme.Label((string)rows[i + 1], Theme.Text);
+                        c.MaximumSize = new Size(380, 0);
+                    }
+                    body.Controls.Add(c);
+                }
+                Button ok = Theme.Button(confirm, Theme.Green, null);
+                Button cancel = Theme.Button("Cancel", Theme.Border, null);
+                ok.DialogResult = DialogResult.OK;
+                cancel.DialogResult = DialogResult.Cancel;
+                FlowLayoutPanel buttons = Theme.Row(ok, cancel);
+                buttons.Dock = DockStyle.None;
+                buttons.Margin = new Padding(0, 12, 0, 0);
+                body.Controls.Add(buttons);
+                f.Controls.Add(body);
+                f.AcceptButton = ok;
+                f.CancelButton = cancel;
+                return f.ShowDialog(this) == DialogResult.OK;
+            }
+        }
+
         void NewServer()
         {
-            string name = txtNewName.Text.Trim();
-            if (name.Length == 0) { Warn("Enter a name for the new server."); return; }
+            TreeItem item = Selected();
+            ComboBox region = Choice(260, "AU/NZ", "US/NA", "UK", "EU", "Global");
+            ComboBox category = Choice(260, Categories);
+            ComboBox visibility = Choice(260, "Listed", "Unlisted");
+            if (item != null && item.Region != null) region.SelectedItem = item.Region;
+            if (item != null && item.Category != null) category.SelectedItem = item.Category;
+            TextBox name = Theme.TextBox(260), pin = Theme.TextBox(80), owner = Theme.TextBox(260);
+            pin.MaxLength = 4;
+            if (!Ask("[1] New Server", "Create Server", "Region", region, "Category (fixed)", category, "Server name", name,
+                "Visibility", visibility, "4-digit PIN (optional)", pin, "Owner username (optional)", owner)) return;
+            if (name.Text.Trim().Length == 0) { Warn("Enter a name for the new server."); return; }
             Dictionary<string, object> body = new Dictionary<string, object>();
-            body["name"] = name;
-            body["region"] = cmbRegion.Text;
-            body["category"] = cmbCategory.Text;
-            body["subCategories"] = SelectedPath();
-            body["visibility"] = cmbVisibility.Text.ToLowerInvariant();
-            body["pin"] = txtNewPin.Text.Trim();
-            body["owner"] = txtOwner.Text.Trim();
-            Edit("POST", "/admin/api/servers", body, "Create server " + name,
-                delegate { txtNewName.Text = ""; txtNewPin.Text = ""; txtOwner.Text = ""; });
+            body["name"] = name.Text.Trim();
+            body["region"] = region.Text;
+            body["category"] = category.Text;
+            body["visibility"] = visibility.Text.ToLowerInvariant();
+            body["pin"] = pin.Text.Trim();
+            body["owner"] = owner.Text.Trim();
+            Edit("POST", "/admin/api/servers", body, "Create server " + name.Text.Trim(), null);
         }
 
         void NewSubCategory()
         {
-            string name = txtNewName.Text.Trim();
-            if (name.Length == 0) { Warn("Enter a name for the new sub-category."); return; }
-            string[] path = SelectedPath().Concat(new string[] { name }).ToArray();
-            if (path.Length > MaxSubCategoryDepth) { Warn("Sub-categories go " + MaxSubCategoryDepth + " levels deep at most."); return; }
-            Dictionary<string, object> body = Place(cmbRegion.Text, cmbCategory.Text, path);
-            Edit("POST", "/admin/api/subcategories", body, "Add sub-category " + string.Join(" > ", path),
-                delegate { txtNewName.Text = ""; });
-        }
-
-        static Dictionary<string, object> Place(string region, string category, string[] path)
-        {
+            TreeItem item = Selected();
+            if (item == null || item.ServerId == null) { Warn("Select a server in the tree first."); return; }
+            if (item.Path.Length >= MaxSubCategoryDepth) { Warn("Sub-categories go " + MaxSubCategoryDepth + " levels deep at most."); return; }
+            TextBox name = Theme.TextBox(260);
+            name.MaxLength = 24;
+            if (!Ask("[2] New Sub-Category (Inside Server)", "Create Sub-Category", "Server", item.ServerName,
+                "Parent sub-category", item.Path.Length > 0 ? string.Join(" > ", item.Path) : "(server root)",
+                "New sub-category name (level " + (item.Path.Length + 1) + " of " + MaxSubCategoryDepth + ")", name)) return;
+            if (name.Text.Trim().Length == 0) { Warn("Enter a name for the new sub-category."); return; }
             Dictionary<string, object> body = new Dictionary<string, object>();
-            body["region"] = region;
-            body["category"] = category;
-            body["subCategories"] = path;
-            return body;
+            body["name"] = name.Text.Trim();
+            body["parentPath"] = item.Path;
+            Edit("POST", "/admin/api/servers/" + Esc(item.ServerId) + "/folders", body,
+                "Add sub-category " + name.Text.Trim() + " in " + PlaceOf(item), null);
         }
 
-        /// <summary>Adds to the selected server, else to the server of the channel in the Channel box.</summary>
         void NewSubChannel()
         {
-            string name = txtNewName.Text.Trim();
             TreeItem item = Selected();
-            string[] parent;
-            if (item != null && item.ServerId != null) parent = new string[] { item.ServerId, item.ServerName };
-            else if (!treeServers.TryGetValue(txtChan.Text.Trim().ToLowerInvariant(), out parent)) { Warn("Select a server in the tree first."); return; }
-            if (name.Length == 0) { Warn("Enter a name for the new sub-channel."); return; }
+            if (item == null || item.ServerId == null) { Warn("Select a server in the tree first."); return; }
+            TextBox name = Theme.TextBox(260);
+            name.MaxLength = 24;
+            if (!Ask("[3] New Voice Channel (Inside Server / Sub-Category)", "Create Voice Channel", "Server", item.ServerName,
+                "Sub-category", item.Path.Length > 0 ? string.Join(" > ", item.Path) : "(server root)",
+                "Voice channel name", name)) return;
+            if (name.Text.Trim().Length == 0) { Warn("Enter a name for the new voice channel."); return; }
             Dictionary<string, object> body = new Dictionary<string, object>();
-            body["name"] = name;
-            Edit("POST", "/admin/api/servers/" + Esc(parent[0]) + "/subchannels", body, "Add sub-channel " + name + " to " + parent[1],
-                delegate { txtNewName.Text = ""; });
+            body["name"] = name.Text.Trim();
+            body["folderPath"] = item.Path;
+            Edit("POST", "/admin/api/servers/" + Esc(item.ServerId) + "/subchannels", body,
+                "Add voice channel " + name.Text.Trim() + " to " + PlaceOf(item), null);
         }
 
         void DeleteChannel()
@@ -1425,9 +1477,8 @@ namespace ProxNodeServerManager
             TreeItem item = Selected();
             if (item != null && item.Kind == "folder")
             {
-                string folder = string.Join(" > ", item.Path);
-                if (!ConfirmOnServer("Delete the sub-category '" + folder + "' and the empty ones under it?")) return;
-                Edit("DELETE", "/admin/api/subcategories", Place(item.Region, item.Category, item.Path), "Delete " + folder, null);
+                if (!ConfirmOnServer("Delete the sub-category '" + PlaceOf(item) + "' and the empty ones under it?")) return;
+                Edit("DELETE", item.DeletePath, null, "Delete " + PlaceOf(item), null);
                 return;
             }
             string name = txtChan.Text.Trim();
@@ -1439,7 +1490,7 @@ namespace ProxNodeServerManager
             }
             else if (!treeDeletes.TryGetValue(name.ToLowerInvariant(), out path)) path = "/admin/api/channels/" + Esc(name);
             bool wholeServer = path.StartsWith("/admin/api/servers/") && !path.Contains("/subchannels/");
-            if (!ConfirmOnServer("Delete '" + name + "'" + (wholeServer ? " and all its sub-channels?" : "?"))) return;
+            if (!ConfirmOnServer("Delete '" + name + "'" + (wholeServer ? " and everything inside it?" : "?"))) return;
             Edit("DELETE", path, null, "Delete " + name, null);
         }
 
@@ -1870,19 +1921,10 @@ namespace ProxNodeServerManager
             txtChan = Theme.TextBox(180);
             txtPin = Theme.TextBox(110);
             btnSaveChannel = Theme.Button("Add / Update Permanent", Theme.Green, SaveChannel);
-            txtNewName = Theme.TextBox(160);
-            txtOwner = Theme.TextBox(100);
-            txtNewPin = Theme.TextBox(60);
-            txtNewPin.MaxLength = 4;
-            cmbRegion = Choice(80, "AU/NZ", "US/NA", "UK", "EU", "Global");
-            cmbCategory = Choice(160, Categories);
-            cmbVisibility = Choice(90, "Listed", "Unlisted");
-            btnNewServer = Theme.Button("+ Create Server", Theme.Green, NewServer);
-            btnNewFolder = Theme.Button("+ Add Sub-Category", Theme.Blue, NewSubCategory);
-            lblLocation = Theme.Label("", Theme.Muted);
-            cmbRegion.SelectedIndexChanged += delegate { UpdateActions(); };
-            cmbCategory.SelectedIndexChanged += delegate { UpdateActions(); };
-            btnNewSub = Theme.Button("+ Add Sub-Channel", Theme.Blue, NewSubChannel);
+            btnNewServer = Theme.Button("[1] New Server", Theme.Green, NewServer);
+            btnNewFolder = Theme.Button("[2] New Sub-Category (Inside Server)", Theme.Blue, NewSubCategory);
+            btnNewSub = Theme.Button("[3] New Voice Channel (Inside Server / Sub-Category)", Theme.Amber, NewSubChannel);
+            lblTarget = Theme.Label("", Theme.Muted);
             btnDeleteChannel = Theme.Button("Delete Selected", Theme.Red, DeleteChannel);
             btnCloseRoom = Theme.Button("Reset Room", Theme.Amber, CloseRoom);
             lblRooms = Theme.Label("", Theme.Muted);
@@ -1891,10 +1933,8 @@ namespace ProxNodeServerManager
             Panel rooms = Theme.Card(treeChannels,
                 Theme.Row(Theme.Label("Channel", Theme.Muted), txtChan, Theme.Label("PIN (blank = open)", Theme.Muted), txtPin,
                     btnSaveChannel, btnDeleteChannel, btnCloseRoom),
-                Theme.Row(Theme.Label("New name", Theme.Muted), txtNewName, btnNewFolder, btnNewSub, Theme.Label("Region", Theme.Muted), cmbRegion,
-                    Theme.Label("Category", Theme.Muted), cmbCategory,
-                    cmbVisibility, Theme.Label("PIN", Theme.Muted), txtNewPin, Theme.Label("Owner (optional)", Theme.Muted), txtOwner, btnNewServer),
-                Theme.Row(lblLocation),
+                Theme.Row(btnNewServer, btnNewFolder, btnNewSub),
+                Theme.Row(lblTarget),
                 Theme.Row(Theme.Label("Empty Channel Retention (Hours)", Theme.Muted), numRetention, btnSaveRetention, lblRooms));
 
             lblService1 = Theme.Label("", Theme.Muted);

@@ -21,13 +21,12 @@ import { BillingError, applyPlan, createVouchers, isPaidPlan, revokeVoucher, unu
 import { auditUpgrade, readAudit } from './audit';
 import {
   TreeError,
+  addFolder,
   addSubChannel,
   adminView,
   clashesOnMesh,
   createServer,
-  createSubCategory,
-  listSubCategories,
-  removeSubCategory,
+  removeFolder,
   emptyRetentionHours,
   isUserServer,
   listServers,
@@ -156,7 +155,6 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
       revoked: revokedAccounts(),
       rooms,
       servers: adminView(deps.activeCount),
-      subCategories: listSubCategories(),
       emptyRetentionHours: emptyRetentionHours(),
     });
   });
@@ -186,7 +184,7 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
   /** The whole tree with PINs and owners, and who is in each room. `/channels` is the same list. */
   app.get(['/admin/api/servers', '/admin/api/channels'], auth, async (_req, res) => {
     const rooms = await deps.getRoomsSnapshot().catch(() => []);
-    res.json({ servers: adminView(deps.activeCount), subCategories: listSubCategories(), rooms });
+    res.json({ servers: adminView(deps.activeCount), rooms });
   });
 
   app.post('/admin/api/servers', auth, async (req, res) => {
@@ -202,17 +200,18 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
     }
   });
 
-  app.post('/admin/api/subcategories', auth, (req, res) => {
+  app.post('/admin/api/servers/:id/folders', auth, (req, res) => {
     try {
-      return res.json({ ok: true, subCategory: createSubCategory(req.body ?? {}, '', true) });
+      addFolder(String(req.params.id), req.body?.name, req.body?.parentPath, '', null);
+      return res.json({ ok: true });
     } catch (err) {
       return treeFailure(res, err);
     }
   });
 
-  app.delete('/admin/api/subcategories', auth, (req, res) => {
+  app.delete('/admin/api/servers/:id/folders/:folderId', auth, (req, res) => {
     try {
-      removeSubCategory(req.body ?? {});
+      removeFolder(String(req.params.id), String(req.params.folderId));
       return res.json({ ok: true });
     } catch (err) {
       return treeFailure(res, err);
@@ -222,7 +221,7 @@ export function registerAdminRoutes(app: express.Express, deps: AdminDeps) {
   app.post('/admin/api/servers/:id/subchannels', auth, async (req, res) => {
     await deps.getRoomsSnapshot().catch(() => []);
     try {
-      addSubChannel(String(req.params.id), req.body?.name, '', null, deps.takenNames());
+      addSubChannel(String(req.params.id), req.body?.name, req.body?.folderPath, '', null, deps.takenNames());
       return res.json({ ok: true });
     } catch (err) {
       return treeFailure(res, err);
